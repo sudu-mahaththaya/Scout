@@ -1,0 +1,46 @@
+/// Sources page: built-in lists from the config repository and a custom URL.
+namespace scout
+
+pub fn draw_sources(mut v: ui.View<Msg>, pal: Palette, s: State) {
+    let cap = ts(mut v, pal.text3, 12.0, ui.FACE_REGULAR)
+    let mono = ts(mut v, pal.text2, 11.0, ui.FACE_TABULAR_MONO)
+
+    card(mut v, "src-list", pal, |mut v| {
+        v.text("t", "Config sources", ts(mut v, pal.text, 13.5, ui.FACE_SEMIBOLD))
+        v.text("p", "Lists from 0xRadikal/Free-v2ray-Configs. Scout reads plain link lists and base64 lists. The repository updates often, so fetch again when results get old.", cap)
+        for i in 0..SOURCE_COUNT {
+            let active = s.source == i
+            v.row("src${i}", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                v.col("l", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.row("nm", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("n", source_name(i), ts(mut v, pal.text, 13.0, ui.FACE_MEDIUM))
+                        if active { badge(mut v, "ab", "Active", .Accent, pal) }
+                    }
+                    v.text("d", source_note(i), cap)
+                    v.text("u", source_url(i, ""), mono)
+                }
+                if active {
+                    v.text("cur", "In use", ts(mut v, pal.accent_text, 12.0, ui.FACE_SEMIBOLD))
+                } else {
+                    button_sm(mut v, "use${i}", "Use", .Secondary, pal, .SetSource(i))
+                }
+            }
+        }
+    })
+
+    card(mut v, "custom", pal, |mut v| {
+        v.row("title", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("t", "Custom URL", ts(mut v, pal.text, 13.5, ui.FACE_SEMIBOLD))
+            if s.source == CUSTOM_SOURCE { badge(mut v, "cb", "Active", .Accent, pal) }
+        }
+        v.text("p", "Use your own plain or base64 config list. The URL must start with http:// or https://.", cap)
+        input(mut v, "url-in", pal, "https://example.com/configs.txt", s.url_in, |move x| .SetUrlIn(move x))
+        v.row("act", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            button(mut v, "use-custom", "Use custom URL", .Primary, pal, .UseCustomUrl)
+            if s.custom_url.len() > 0u64 {
+                v.text("cur", "Saved URL: ${s.custom_url}", cap)
+            }
+        }
+        v.text("note", "Switching the source clears the current list. Press Find working config on the Finder page to fetch and scan it.", cap)
+    })
+}

@@ -1,0 +1,717 @@
+/// Throne Scout: free config finder with automatic SNI search for Throne for Blood.
+///
+/// App flow: `draw(s, v)` describes the window from `State`, and `on(s, msg, cmds)`
+/// changes `State` when the user acts. `main()` opens the window with `ui.run`.
+///
+/// Network work uses the system `curl` program through `std.sys.Process`:
+/// - fetch a config list from the 0xRadikal/Free-v2ray-Configs repository;
+/// - test a TLS handshake + HTTP reply with a chosen SNI (`curl --resolve`).
+namespace scout
+
+/// Top-level pages shown in the sidebar.
+@derive(Copy, Eq, Show) enum Page { Finder, Sources, Guide }
+
+const LIMITS: [u64; 4] = [10, 25, 50, 100]
+
+/// App state. Draw from it in `draw`; change it in `on`.
+struct State {
+    page: Page = .Finder
+    mode: Mode = .Dark
+    accent: Accent = .Prism
+    settings_open: bool = false
+    source: u64 = 0
+    custom_url: str = ""
+    url_in: str = ""
+    sni_mode: SniMode = .Auto
+    isp: u64 = 0
+    sni_in: str = ""
+    cfgs: Vec<Cfg>
+    total: u64 = 0
+    skipped: u64 = 0
+    truncated: bool = false
+    status: str = "No configs yet. Press Find working config."
+    sel: Option<u64> = .None
+    best: Option<u64> = .None
+    scan_on: bool = false
+    scan_pos: u64 = 0
+    scan_tested: u64 = 0
+    scan_total: u64 = 0
+    scan_gen: u64 = 0
+    scan_note: str = ""
+    limit: u64 = DEFAULT_LIMIT
+    stop_first: bool = true
+    toast_on: bool = false
+    toast_id: u64 = 0
+    toast_msg: str = ""
+    tone: Tone = .Info
+}
+
+/// Every user action and timer that can change state.
+@derive(Eq, Show) enum Msg {
+    Navigate(Page)
+    SetTheme(Mode)
+    ToggleTheme
+    SetAccent(Accent)
+    OpenSettings
+    CloseSettings
+    SetSni(str)
+    SetIsp(u64)
+    SetMode(SniMode)
+    SetSource(u64)
+    SetUrlIn(str)
+    UseCustomUrl
+    Fetch
+    AutoFind
+    ScanStep(u64)
+    StopScan
+    Select(u64)
+    TestSelected
+    RetestBest
+    SendSelected
+    SendBest
+    SetLimit(u64)
+    ToggleStopFirst
+    ExpireToast(u64)
+    DismissToast(u64)
+}
+
+fn initial_state() -> State {
+    State { cfgs: Vec.new<Cfg>() }
+}
+
+fn page_title(p: Page) -> str {
+    match p { .Finder => "Finder", .Sources => "Sources", .Guide => "Guide" }
+}
+
+fn page_subtitle(p: Page) -> str {
+    match p {
+        .Finder => "Fetch free configs, find a working SNI, and send the best one to Throne."
+        .Sources => "Config lists from 0xRadikal/Free-v2ray-Configs, plus your own URL."
+        .Guide => "How the SNI check works, what it can prove, and what it cannot."
+    }
+}
+
+fn show_toast(mut s: State, tone: Tone, move text: str) -> u64 {
+    s.toast_id += 1u64
+    s.toast_on = true
+    s.tone = tone
+    s.toast_msg = text
+    s.toast_id
+}
+
+fn has_best(s: State) -> bool {
+    match s.best { .Some(_) => true, .None => false }
+}
+
+fn best_index(s: State) -> u64 {
+    match s.best { .Some(i) => i, .None => u64.MAX }
+}
+
+fn sel_index(s: State) -> u64 {
+    match s.sel { .Some(i) => i, .None => u64.MAX }
+}
+
+fn reachable_count(s: State) -> u64 {
+    let n = 0u64
+    for i in 0..s.cfgs.len() {
+        if s.cfgs[i].state is .Reachable { n += 1u64 }
+    }
+    n
+}
+
+fn eligible_total(s: State) -> u64 {
+    let n = 0u64
+    for i in 0..s.cfgs.len() {
+        if s.cfgs[i].tls && n < s.limit { n += 1u64 }
+    }
+    n
+}
+
+fn clear_list(mut s: State, move text: str) {
+    s.scan_on = false
+    s.scan_gen += 1u64
+    s.cfgs = Vec.new<Cfg>()
+    s.total = 0u64
+    s.skipped = 0u64
+    s.truncated = false
+    s.sel = .None
+    s.best = .None
+    s.scan_tested = 0u64
+    s.scan_total = 0u64
+    s.scan_pos = 0u64
+    s.scan_note = ""
+    s.status = text
+}
+
+/// Fetch one URL with curl. Returns the body text or an error message.
+fn http_get(url: str) -> Result<str, str> needs { std.sys.Process } {
+    let c = std.sys.command("curl")
+    c.args.push("-fsSL")
+    c.args.push("--max-time")
+    c.args.push("20")
+    c.args.push("-A")
+    c.args.push("ThroneScout/0.1")
+    c.args.push(url.clone())
+    c.timeout_ns = 25_000_000_000u64
+    let out = std.sys.Process.run(c) catch {
+        std.sys.Nonzero { .. } => return .Err("Cannot fetch the list. Check the connection and that curl is installed."),
+        std.sys.IoError { .. } => return .Err("Cannot fetch the list. Check the connection and that curl is installed.")
+    }
+    if out.stdout.len() == 0u64 { return .Err("The source sent an empty list.") }
+    .Ok("${out.stdout}")
+}
+
+/// Run the curl TLS/SNI test for one host, port, and SNI.
+///
+/// Calls curl directly, without a shell, so it also works on Windows.
+fn run_test(host: str, port: u64, sni: str) -> TestResult needs { std.sys.Process } {
+    let c = std.sys.command("curl")
+    let args = test_curl_args(host, port, sni, std.os.NULL_DEVICE)
+    for i in 0..args.len() {
+        c.args.push(args[i].clone())
+    }
+    c.timeout_ns = 6_000_000_000u64
+    let out = std.sys.Process.run_status(c) catch {
+        std.sys.IoError { .. } => return TestResult { ok: false, ms: 0u64, detail: "Cannot run curl. Install curl and add it to PATH.", rc: 999u64 }
+    }
+    let rc = if out.timed_out {
+        28u64
+    } else {
+        match out.status {
+            std.sys.Exit.Code { code } => code.to_u64(),
+            _ => 999u64
+        }
+    }
+    parse_test_output("${out.stdout} rc=${rc}")
+}
+
+/// Fetch the current source and replace the config list.
+fn fetch_now(mut s: State) -> bool needs { std.sys.Process } {
+    let url = source_url(s.source, s.custom_url)
+    let nm = source_name(s.source)
+    if url.len() == 0u64 {
+        s.status = "Set a custom URL first."
+        return false
+    }
+    match http_get(url) {
+        .Err(e) => {
+            s.status = e
+            false
+        }
+        .Ok(text) => {
+            let p = parse_list(text)
+            let n = p.cfgs.len()
+            let tls_n = p.tls
+            let tot = p.total
+            let skip = p.skipped
+            let trunc = p.truncated
+            s.cfgs = p.cfgs
+            s.total = tot
+            s.skipped = skip
+            s.truncated = trunc
+            s.sel = .None
+            s.best = .None
+            s.scan_on = false
+            s.scan_tested = 0u64
+            s.scan_total = 0u64
+            s.scan_pos = 0u64
+            s.scan_note = ""
+            let extra = if trunc { " showing first ${n} of ${tot}" } else { "" }
+            s.status = "${nm}: ${n} configs · ${tls_n} TLS can be SNI-tested · ${skip} skipped.${extra}"
+            n > 0u64
+        }
+    }
+}
+
+/// Test one config row, trying its candidate SNI domains in order and keeping the first pass.
+fn test_cfg_now(mut s: State, idx: u64) -> bool needs { std.sys.Process } {
+    if idx >= s.cfgs.len() { return false }
+    let c = s.cfgs[idx]
+    if !c.tls {
+        s.cfgs[idx] = fail_test(c, "SNI test does not apply", 1u64)
+        return false
+    }
+    let cands = candidate_list(s.sni_mode, s.isp, s.sni_in, c.orig_sni)
+    let order = Vec.new<Candidate>()
+    if s.sni_mode is .Auto && c.orig_sni.len() > 0u64 {
+        let free = is_free_candidate(s.sni_mode, s.isp, s.sni_in, c.orig_sni)
+        order.push(Candidate { domain: c.orig_sni.clone(), free })
+    }
+    for i in 0..cands.len() {
+        let d = cands[i].domain
+        if s.sni_mode is .Auto && std.text.eq_ignore_ascii_case(d, c.orig_sni) { continue }
+        order.push(Candidate { domain: "${d}", free: cands[i].free })
+    }
+    if order.len() == 0u64 {
+        s.cfgs[idx] = fail_test(c, "No SNI to try", 0u64)
+        return false
+    }
+    let passed = false
+    let chosen = Candidate { domain: "", free: false }
+    let last = TestResult { ok: false, ms: 0u64, detail: "No SNI tried", rc: 999u64 }
+    let tried = 0u64
+    for i in 0..order.len() {
+        let cand = Candidate { domain: order[i].domain.clone(), free: order[i].free }
+        let res = run_test(c.host, c.port, cand.domain)
+        let ok = res.ok
+        let ms = res.ms
+        let det = res.detail
+        let rc = res.rc
+        last = TestResult { ok, ms, detail: det, rc }
+        tried = i + 1u64
+        if ok {
+            chosen = cand
+            passed = true
+            break
+        }
+        // Auto mode starts with a probe on the config's own SNI. A network-level
+        // failure there means the server is down; do not try more SNI domains.
+        if s.sni_mode is .Auto && i == 0u64 && c.orig_sni.len() > 0u64 {
+            if rc == 6u64 || rc == 7u64 || rc == 28u64 || rc == 52u64 || rc == 56u64 { break }
+        }
+    }
+    if passed {
+        s.cfgs[idx] = pass_test(c, chosen, last)
+    } else {
+        let det = last.detail
+        s.cfgs[idx] = fail_test(c, det, tried)
+    }
+    passed
+}
+
+/// Home folder: HOME on Unix, USERPROFILE on Windows.
+fn home_dir() -> str needs { std.sys.Env } {
+    let h = std.sys.Env.var("HOME") ?? ""
+    if h.len() > 0u64 { return h }
+    std.sys.Env.var("USERPROFILE") ?? ""
+}
+
+/// Write one link to the Throne inbox file. Throne loads it on the next start.
+fn send_to_inbox(link: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let home = home_dir()
+    if home.len() == 0u64 { return .Err("Home folder is not set.") }
+    let dir = "$home${INBOX_DIR}"
+    let exists = std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        std.sys.Fs.create_dir(dir) catch { std.sys.IoError { .. } => return .Err("Cannot create ${dir}.") }
+    }
+    let file = "$dir/inbox.txt"
+    std.sys.write_text(file, "${link.trim()}\n") catch { std.sys.IoError { .. } => return .Err("Cannot write ${file}.") }
+    .Ok(file)
+}
+
+/// First reachable row, or the selected row, as the toast text.
+fn send_index(mut s: State, idx: u64) -> Option<u64> needs { std.sys.Env, std.sys.Fs } {
+    if idx >= s.cfgs.len() { return .None }
+    let c = s.cfgs[idx]
+    if c.link.len() == 0u64 { return .None }
+    match send_to_inbox(c.link) {
+        .Ok(_path) => .Some(idx),
+        .Err(_e) => .None
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    match msg {
+        .Navigate(p) => { s.page = p; s.settings_open = false }
+        .ToggleTheme => s.mode = if s.mode is .Dark { .Light } else { .Dark }
+        .SetTheme(m) => s.mode = m
+        .SetAccent(a) => s.accent = a
+        .OpenSettings => s.settings_open = true
+        .CloseSettings => s.settings_open = false
+        .SetSni(t) => s.sni_in = t
+        .SetIsp(i) => { if i < ISP_COUNT { s.isp = i } }
+        .SetMode(m) => s.sni_mode = m
+        .SetUrlIn(t) => s.url_in = t
+        .SetLimit(n) => s.limit = n
+        .ToggleStopFirst => s.stop_first = if s.stop_first { false } else { true }
+        .SetSource(i) => {
+            if i < SOURCE_COUNT && s.source != i {
+                s.source = i
+                let t = "Source set to ${source_name(i)}. Press Fetch configs or Find working config."
+                clear_list(mut s, move t)
+                let id = show_toast(mut s, .Info, "Source: ${source_name(i)}.")
+                cmds.after(std.time.millis(3200), .ExpireToast(id))
+            }
+        }
+        .UseCustomUrl => {
+            let u = s.url_in.trim()
+            let okurl = u.len() > 10u64 && (u.starts_with("http://") || u.starts_with("https://"))
+            if !okurl {
+                let id = show_toast(mut s, .Warning, "Enter a full http(s) URL.")
+                cmds.after(std.time.millis(3200), .ExpireToast(id))
+            } else {
+                s.custom_url = "${u}"
+                s.source = CUSTOM_SOURCE
+                s.page = .Finder
+                let t = "Custom source set. Press Fetch configs to load it."
+                clear_list(mut s, move t)
+                let id = show_toast(mut s, .Success, "Custom source set.")
+                cmds.after(std.time.millis(3200), .ExpireToast(id))
+            }
+        }
+        .Fetch => {
+            let ok = fetch_now(mut s)
+            let id = if ok {
+                show_toast(mut s, .Success, "Config list loaded.")
+            } else {
+                let t = "${s.status}"
+                show_toast(mut s, .Warning, move t)
+            }
+            cmds.after(std.time.millis(3400), .ExpireToast(id))
+        }
+        .AutoFind => {
+            if s.sni_mode is .Fixed && s.sni_in.trim().len() == 0u64 {
+                let id = show_toast(mut s, .Warning, "Enter a free SNI domain first, or switch to Auto.")
+                cmds.after(std.time.millis(3200), .ExpireToast(id))
+                return cmds
+            }
+            s.scan_on = false
+            s.scan_gen += 1u64
+            if s.cfgs.len() == 0u64 {
+                let ok = fetch_now(mut s)
+                if !ok {
+                    let t = "${s.status}"
+                    let id = show_toast(mut s, .Warning, move t)
+                    cmds.after(std.time.millis(3400), .ExpireToast(id))
+                    return cmds
+                }
+            }
+            for i in 0..s.cfgs.len() {
+                let c = s.cfgs[i]
+                if c.tls { s.cfgs[i] = fresh_cfg(c) }
+            }
+            let n = eligible_total(s)
+            if n == 0u64 {
+                let id = show_toast(mut s, .Warning, "No TLS configs to test in this list. Try another source.")
+                cmds.after(std.time.millis(3400), .ExpireToast(id))
+                return cmds
+            }
+            s.scan_gen += 1u64
+            let gen = s.scan_gen
+            s.scan_on = true
+            s.scan_pos = 0u64
+            s.scan_tested = 0u64
+            s.scan_total = n
+            s.best = .None
+            s.sel = .None
+            s.scan_note = "Starting scan · up to ${n} configs"
+            s.status = "Testing TLS + SNI on up to ${n} configs..."
+            cmds.after(std.time.millis(80), .ScanStep(gen))
+        }
+        .ScanStep(gen) => {
+            if !s.scan_on || gen != s.scan_gen { return cmds }
+            let idx = s.scan_pos
+            while idx < s.cfgs.len() {
+                if s.cfgs[idx].tls && s.cfgs[idx].state is .Untested { break }
+                idx += 1u64
+            }
+            if idx >= s.cfgs.len() || s.scan_tested >= s.scan_total {
+                s.scan_on = false
+                s.scan_gen += 1u64
+                s.scan_note = ""
+                let found = has_best(s)
+                let text = if found {
+                    "Scan done. Working config is ready below."
+                } else {
+                    "Scan done. No working config in ${s.scan_tested} tested. Try a bigger limit or another source."
+                }
+                s.status = "${text}"
+                let id = show_toast(mut s, if found { .Success } else { .Warning }, move text)
+                cmds.after(std.time.millis(3600), .ExpireToast(id))
+                return cmds
+            }
+            s.scan_pos = idx + 1u64
+            let c = s.cfgs[idx]
+            s.scan_note = "Testing ${s.scan_tested + 1u64}/${s.scan_total} · ${c.kind} ${c.host}:${c.port}"
+            let ok = test_cfg_now(mut s, idx)
+            s.scan_tested += 1u64
+            let stop_now = false
+            if ok {
+                if !has_best(s) {
+                    s.best = .Some(idx)
+                    s.sel = .Some(idx)
+                }
+                if s.stop_first { stop_now = true }
+            }
+            if stop_now || s.scan_tested >= s.scan_total {
+                s.scan_on = false
+                s.scan_gen += 1u64
+                s.scan_note = ""
+                let found = has_best(s)
+                let text = if found {
+                    let b = best_index(s)
+                    let cname = s.cfgs[b].name
+                    let ms = s.cfgs[b].ms
+                    "Working config found: ${cname} (${ms} ms)."
+                } else {
+                    "Scan done. No working config in ${s.scan_tested} tested. Try a bigger limit or another source."
+                }
+                s.status = "${text}"
+                let id = show_toast(mut s, if found { .Success } else { .Warning }, move text)
+                cmds.after(std.time.millis(3600), .ExpireToast(id))
+                return cmds
+            }
+            s.scan_note = "Tested ${s.scan_tested}/${s.scan_total} · testing next..."
+            cmds.after(std.time.millis(40), .ScanStep(gen))
+        }
+        .StopScan => {
+            if s.scan_on {
+                s.scan_on = false
+                s.scan_gen += 1u64
+                s.scan_note = ""
+                s.status = "Scan stopped after ${s.scan_tested} tests."
+                let id = show_toast(mut s, .Info, "Scan stopped.")
+                cmds.after(std.time.millis(3200), .ExpireToast(id))
+            }
+        }
+        .Select(i) => {
+            if i < s.cfgs.len() { s.sel = .Some(i) }
+        }
+        .TestSelected => {
+            let idx = sel_index(s)
+            if idx >= s.cfgs.len() {
+                let id = show_toast(mut s, .Warning, "Select a config first.")
+                cmds.after(std.time.millis(3200), .ExpireToast(id))
+                return cmds
+            }
+            if !s.cfgs[idx].tls {
+                let c = s.cfgs[idx]
+                s.cfgs[idx] = fail_test(c, "SNI test does not apply", 1u64)
+                let id = show_toast(mut s, .Warning, "This config is not TLS. SNI test does not apply.")
+                cmds.after(std.time.millis(3200), .ExpireToast(id))
+                return cmds
+            }
+            let ok = test_cfg_now(mut s, idx)
+            if ok {
+                if !has_best(s) { s.best = .Some(idx) }
+                let ms = s.cfgs[idx].ms
+                let id = show_toast(mut s, .Success, "TLS test passed (${ms} ms).")
+                cmds.after(std.time.millis(3200), .ExpireToast(id))
+            } else {
+                let det = s.cfgs[idx].detail
+                let id = show_toast(mut s, .Warning, "Test failed: ${det}")
+                cmds.after(std.time.millis(3400), .ExpireToast(id))
+            }
+        }
+        .RetestBest => {
+            let idx = best_index(s)
+            if idx >= s.cfgs.len() { return cmds }
+            let ok = test_cfg_now(mut s, idx)
+            if ok {
+                let ms = s.cfgs[idx].ms
+                let id = show_toast(mut s, .Success, "TLS test passed (${ms} ms).")
+                cmds.after(std.time.millis(3200), .ExpireToast(id))
+            } else {
+                let det = s.cfgs[idx].detail
+                let id = show_toast(mut s, .Warning, "Test failed: ${det}")
+                cmds.after(std.time.millis(3400), .ExpireToast(id))
+            }
+        }
+        .SendSelected => {
+            let idx = sel_index(s)
+            match send_index(mut s, idx) {
+                .Some(_) => {
+                    let id = show_toast(mut s, .Success, "Sent to Throne. Start or restart Throne for Blood to load it.")
+                    cmds.after(std.time.millis(3600), .ExpireToast(id))
+                }
+                .None => {
+                    let id = show_toast(mut s, .Warning, "Select a config first.")
+                    cmds.after(std.time.millis(3200), .ExpireToast(id))
+                }
+            }
+        }
+        .SendBest => {
+            let idx = best_index(s)
+            match send_index(mut s, idx) {
+                .Some(_) => {
+                    let id = show_toast(mut s, .Success, "Sent to Throne. Start or restart Throne for Blood to load it.")
+                    cmds.after(std.time.millis(3600), .ExpireToast(id))
+                }
+                .None => {
+                    let id = show_toast(mut s, .Warning, "No working config yet.")
+                    cmds.after(std.time.millis(3200), .ExpireToast(id))
+                }
+            }
+        }
+        .ExpireToast(id) => { if s.toast_on && s.toast_id == id { s.toast_on = false } }
+        .DismissToast(id) => { if s.toast_on && s.toast_id == id { s.toast_on = false } }
+    }
+    move cmds
+}
+
+fn sni_summary(s: State) -> str {
+    if s.sni_mode is .Fixed {
+        let f = s.sni_in.trim()
+        if f.len() > 0u64 { "Fixed · ${f}" } else { "Fixed · no domain yet" }
+    } else {
+        let f = s.sni_in.trim()
+        if f.len() > 0u64 { "Auto · ${isp_name(s.isp)} + ${f}" } else { "Auto · ${isp_name(s.isp)}" }
+    }
+}
+
+fn draw_sidebar(s: State, mut v: ui.View<Msg>, pal: Palette) {
+    let sb = v.style(ui.Style {
+        bg: .Some(pal.sidebar), border: .Some(pal.border_soft), border_w: 1.0, radius: 12.0,
+        pad: ui.Insets { left: 10.0, right: 10.0, top: 12.0, bottom: 10.0 }
+    })
+    let brand_pad = v.style(ui.Style { pad: ui.Insets { left: 6.0, right: 6.0, top: 2.0, bottom: 10.0 } })
+    let logo = v.style(ui.Style { bg: .Some(pal.accent_ui), radius: 8.0 })
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.raised), border: .Some(pal.border_soft), border_w: 1.0,
+        radius: 10.0, pad: ui.Insets.all(10.0)
+    })
+
+    v.col("sidebar", ui.Box { style: sb, w: .Fixed(228.0), h: .Fill, gap: 2.0 }) { mut v =>
+        v.row("brand", ui.Box { style: brand_pad, w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.stack("logo", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0) }) { mut v =>
+                v.rect("tile", ui.Box { style: logo, w: .Fill, h: .Fill })
+                v.row("glyph", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.decorative()
+                    v.text("o", "S", ts(mut v, pal.on_accent, 15.0, ui.FACE_BOLD))
+                }
+            }
+            v.col("bl", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }) { mut v =>
+                v.text("n", "Scout", ts(mut v, pal.text, 14.0, ui.FACE_SEMIBOLD))
+                v.text("v", "SNI finder 0.1.0", ts(mut v, pal.text3, 11.0, ui.FACE_REGULAR))
+            }
+        }
+
+        v.text("sec1", "FINDER", side_caption(mut v, pal, 8.0, 4.0))
+        sidebar_item(mut v, "nav-finder", pal, "Finder", s.page is .Finder, .Navigate(.Finder))
+        sidebar_item(mut v, "nav-sources", pal, "Sources", s.page is .Sources, .Navigate(.Sources))
+        sidebar_item(mut v, "nav-guide", pal, "Guide", s.page is .Guide, .Navigate(.Guide))
+
+        v.text("sec2", "FREE SNI", side_caption(mut v, pal, 12.0, 4.0))
+        let n_auto = candidate_list(s.sni_mode, s.isp, s.sni_in, "").len()
+        v.col("snicard", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.row("row1", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                status_dot(mut v, "dot", if s.sni_mode is .Auto { pal.accent_ui } else { pal.warning }, 7.0)
+                v.text("t", if s.sni_mode is .Auto { "Auto SNI" } else { "Fixed SNI" },
+                    ts(mut v, if s.sni_mode is .Auto { pal.accent_text } else { pal.warning }, 12.0, ui.FACE_SEMIBOLD))
+            }
+            v.text("isp", if s.sni_mode is .Auto { "ISP: ${isp_name(s.isp)}" } else { "Only one SNI is tried." },
+                ts(mut v, pal.text, 12.5, ui.FACE_MEDIUM))
+            let f = s.sni_in.trim()
+            if f.len() > 0u64 {
+                v.text("mine", "First try: ${f}", ts(mut v, pal.text2, 11.0, ui.FACE_REGULAR))
+            }
+            v.text("n", "${n_auto} SNI domains in the list", ts(mut v, pal.text3, 11.0, ui.FACE_REGULAR))
+        }
+
+        v.spacer("sp", .Fill, .Fill)
+        v.text("sec3", "SESSION", side_caption(mut v, pal, 4.0, 4.0))
+        let tot = s.cfgs.len()
+        let ok = reachable_count(s)
+        v.text("sum1", "Source: ${source_name(s.source)}", ts(mut v, pal.text2, 11.5, ui.FACE_REGULAR))
+        v.text("sum2", "${tot} configs · ${ok} reachable", ts(mut v, pal.text2, 11.5, ui.FACE_REGULAR))
+        divider(mut v, "sd", pal)
+        v.spacer("sp2", .Fill, .Fixed(8.0))
+        sidebar_item(mut v, "nav-settings", pal, "Settings", s.settings_open, .OpenSettings)
+        v.text("foot", "For Throne for Blood · Obsidian Glass", ts(mut v, pal.text3, 10.5, ui.FACE_REGULAR))
+    }
+}
+
+fn draw_titlebar(s: State, mut v: ui.View<Msg>, pal: Palette) {
+    let bar = v.style(ui.Style { pad: ui.Insets { left: 22.0, right: 14.0, top: 0.0, bottom: 0.0 } })
+    v.row("titlebar", ui.Box { style: bar, w: .Fill, h: .Fixed(40.0), align: .Center, gap: 8.0 }) { mut v =>
+        v.text("crumb", "SCOUT  /  ${page_title(s.page)}", ts(mut v, pal.text3, 11.0, ui.FACE_SEMIBOLD))
+        v.space()
+        if s.scan_on {
+            v.text("scan", "Scanning...", ts(mut v, pal.accent_text, 11.5, ui.FACE_SEMIBOLD))
+        }
+        button_sm(mut v, "quick-theme", if s.mode is .Dark { "Light mode" } else { "Dark mode" }, .Ghost, pal, .ToggleTheme)
+        button_sm(mut v, "quick-settings", "Settings", .Secondary, pal, .OpenSettings)
+    }
+}
+
+fn draw_page_header(s: State, mut v: ui.View<Msg>, pal: Palette) {
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 24.0, right: 24.0, top: 2.0, bottom: 12.0 } })
+    v.col("pagehead", ui.Box { style: pad, w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.text("t", page_title(s.page), ts(mut v, pal.text, 20.0, ui.FACE_SEMIBOLD))
+        v.text("s", page_subtitle(s.page), ts(mut v, pal.text2, 12.5, ui.FACE_REGULAR))
+    }
+}
+
+fn draw_statusbar(s: State, mut v: ui.View<Msg>, pal: Palette) {
+    let bar = v.style(ui.Style { pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 0.0 } })
+    let txt = ts(mut v, pal.text2, 11.5, ui.FACE_REGULAR)
+    let muted = ts(mut v, pal.text3, 11.5, ui.FACE_REGULAR)
+    let ok = reachable_count(s)
+    v.col("status-wrap", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+        divider(mut v, "sbtop", pal)
+        v.row("statusbar", ui.Box { style: bar, w: .Fill, h: .Fixed(30.0), align: .Center, gap: 8.0 }) { mut v =>
+            status_dot(mut v, "dot", if s.scan_on { pal.accent_ui } else if has_best(s) { pal.success } else { pal.neutral }, 6.0)
+            match s.sel {
+                .Some(i) => v.text("st", "SNI: ${sni_summary(s)} · Selected #${i + 1u64}", txt),
+                .None => v.text("st", "SNI: ${sni_summary(s)}", txt)
+            }
+            v.space()
+            v.text("src", "Source: ${source_name(s.source)}", muted)
+            v.text("cnt", "${s.cfgs.len()} configs · ${ok} reachable", txt)
+        }
+    }
+}
+
+fn draw_toast(mut v: ui.View<Msg>, pal: Palette, s: State) {
+    let pass = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("toast-layer", ui.Box { style: pass, w: .Fill, h: .Fill, justify: .End, align: .End, pad: ui.Insets.all(18.0) }) { mut v =>
+        let st = v.style(ui.Style {
+            overlay: true, blocks_input: false, bg: .Some(pal.overlay),
+            border: .Some(tone_color(pal, s.tone)), border_w: 1.0, radius: 10.0,
+            pad: ui.Insets { left: 14.0, right: 8.0, top: 8.0, bottom: 8.0 },
+            shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.4
+        })
+        v.row("toast", ui.Box { style: st, w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            status_dot(mut v, "dot", tone_color(pal, s.tone), 8.0)
+            v.text("msg", s.toast_msg, ts(mut v, pal.text, 12.5, ui.FACE_MEDIUM))
+            button_sm(mut v, "dismiss", "Dismiss", .Ghost, pal, .DismissToast(s.toast_id))
+        }
+    }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let pal = palette(s.mode, s.accent)
+    let root_st = v.style(ui.Style {
+        bg: .Some(pal.canvas),
+        gradient: .Some(ui.Gradient { from: pal.canvas_top, to: pal.canvas, vertical: true })
+    })
+    let frame_st = v.style(ui.Style { pad: ui.Insets.all(8.0) })
+    let sheet_st = v.style(ui.Style {
+        bg: .Some(pal.sheet), border: .Some(pal.border_soft), border_w: 1.0,
+        radius: 12.0, clip_children: true,
+        gradient: .Some(ui.Gradient { from: pal.raised, to: pal.sheet, vertical: true })
+    })
+    let scroll_st = v.style(ui.Style { clip_children: true })
+    let content_st = v.style(ui.Style { pad: ui.Insets { left: 24.0, right: 24.0, top: 4.0, bottom: 24.0 } })
+
+    v.stack("root", ui.Box { style: root_st, w: .Fill, h: .Fill }) { mut v =>
+        v.row("frame", ui.Box { style: frame_st, w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            draw_sidebar(s, mut v, pal)
+            v.col("sheet", ui.Box { style: sheet_st, w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                draw_titlebar(s, mut v, pal)
+                draw_page_header(s, mut v, pal)
+                v.scroll("body", ui.Box { style: scroll_st, w: .Fill, h: .Fill }) { mut v =>
+                    v.row("wrap", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v =>
+                        v.col("content", ui.Box { style: content_st, w: .Fill, max_w: 920.0, h: .Hug, gap: 14.0 }) { mut v =>
+                            match s.page {
+                                .Finder => draw_finder(mut v, pal, s)
+                                .Sources => draw_sources(mut v, pal, s)
+                                .Guide => draw_guide(mut v, pal, s)
+                            }
+                        }
+                    }
+                }
+                draw_statusbar(s, mut v, pal)
+            }
+        }
+        if s.settings_open { draw_settings_modal(mut v, pal, s) }
+        if s.toast_on { draw_toast(mut v, pal, s) }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { ui.WindowHost } { ui.run("Throne Scout - SNI Config Finder", 1200.0, 840.0, initial_state(), draw, on) }
+    }
+}

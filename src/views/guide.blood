@@ -1,0 +1,50 @@
+/// Guide page: how SNI free access works, the Sri Lanka presets, and the limits.
+namespace scout
+
+pub fn draw_guide(mut v: ui.View<Msg>, pal: Palette, s: State) {
+    let cap = ts(mut v, pal.text3, 12.5, ui.FACE_REGULAR)
+    let txt = ts(mut v, pal.text2, 12.5, ui.FACE_REGULAR)
+    let mono = ts(mut v, pal.text2, 11.5, ui.FACE_TABULAR_MONO)
+
+    card(mut v, "g-how", pal, |mut v| {
+        v.text("t", "How free SNI access works", ts(mut v, pal.text, 13.5, ui.FACE_SEMIBOLD))
+        v.text("p1", "When you open an HTTPS site, your phone sends the site name (SNI) before encryption starts. Your ISP can read that name. Some packages charge no data when the SNI is a domain on their free list (zero-rated), for example a self-care portal, a bank, or a government site.", txt)
+        v.text("p2", "A proxy config with the right SNI tells the proxy server its real domain and tells the ISP the free domain. If the server accepts the free SNI, the ISP counts the traffic as free, and the proxy carries your real data.", txt)
+        v.text("p3", "Scout does the hard part for you: it tests each config with your free SNI candidates and keeps the first one that completes the TLS handshake.", txt)
+    })
+
+    card(mut v, "g-steps", pal, |mut v| {
+        v.text("t", "Steps", ts(mut v, pal.text, 13.5, ui.FACE_SEMIBOLD))
+        v.text("s1", "1. Find the free domains of your package. Open the operator app or portal, and note which sites load without data charges. Add your best domain in the SNI box.", txt)
+        v.text("s2", "2. Pick your ISP on the Finder page: ${ISP_NAMES[0]}, ${ISP_NAMES[1]}, ${ISP_NAMES[2]}, or ${ISP_NAMES[3]}. Auto mode tries your domain, then the ISP presets, then common Sri Lanka services.", txt)
+        v.text("s3", "3. Pick a source, then press Find working config. Scout fetches the list and tests TLS + SNI one config at a time. With Stop at first working config on, it stops at the first pass.", txt)
+        v.text("s4", "4. Press Send to Throne on the working config. Scout writes the rewritten link to ~/.config/throne-blood/inbox.txt.", txt)
+        v.text("s5", "5. Start or restart Throne for Blood. It loads the link as a new profile and clears the inbox file.", txt)
+    })
+
+    card(mut v, "g-isp", pal, |mut v| {
+        v.text("t", "Sri Lanka ISP presets", ts(mut v, pal.text, 13.5, ui.FACE_SEMIBOLD))
+        v.text("p", "These are candidate domains only. Free lists change with the package and the operator can block the trick at any time. Scout tests every domain, so a wrong preset just fails and the next one is tried.", cap)
+        for i in 0..ISP_COUNT {
+            kv_row(mut v, "isp${i}", pal, isp_name(i), ISP_CANDIDATES[i])
+        }
+        kv_row(mut v, "isp-common", pal, "Common services", COMMON_CANDIDATES)
+        v.text("sni", "SNI now: ${sni_summary(s)}", mono)
+    })
+
+    card(mut v, "g-limits", pal, |mut v| {
+        v.text("t", "What Scout checks and what it does not", ts(mut v, pal.text, 13.5, ui.FACE_SEMIBOLD))
+        v.text("ok", "CHECKED: DNS name of the server, TCP connect, TLS 1.3 handshake with the chosen SNI, the HTTP status reply, and the handshake time. This shows the server is up and accepts your SNI on the wire.", txt)
+        v.text("no1", "NOT CHECKED: the proxy account (VLESS / VMess / Trojan / SS login) and real traffic through the proxy. Scout does not run a proxy core. A config can pass here and still fail inside Throne. Use Test again on a server that changes often.", txt)
+        v.text("no2", "NOT CHECKED: your ISP billing. Only your operator knows which domains are zero-rated for your package.", txt)
+        v.text("no3", "NOT TESTED: Shadowsocks links (no SNI field) and REALITY links (fixed SNI). Scout lists them but marks them Skipped.", txt)
+        v.text("no4", "LIMITS: the list shows at most ${MAX_SHOWN} configs. The test limit counts how many TLS configs Scout tests in one scan.", txt)
+    })
+
+    card(mut v, "g-terms", pal, |mut v| {
+        v.text("t", "Use it fairly", ts(mut v, pal.text, 13.5, ui.FACE_SEMIBOLD))
+        v.text("p", "Free configs come from public sharing groups. They can be slow or go offline without notice. Do not use them for private logins or payments. SNI tricks may break your operator's terms; check the rules that apply to you.", txt)
+        v.text("repo", "Configs: ${REPO}", mono)
+        v.text("inbox", "Throne inbox: ~${INBOX_FILE}", mono)
+    })
+}

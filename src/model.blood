@@ -1,0 +1,721 @@
+/// Scout model: config list parsing, SNI rewrite, Sri Lanka ISP presets,
+/// curl test script, and test output parsing. Pure code, no host services.
+namespace scout
+
+/// Upstream config repository (0xRadikal/Free-v2ray-Configs).
+pub const REPO: str = "https://github.com/0xRadikal/Free-v2ray-Configs"
+pub const REPO_RAW: str = "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main"
+
+/// The list keeps at most this many configs in memory so the table stays fast.
+pub const MAX_SHOWN: u64 = 150
+pub const DEFAULT_LIMIT: u64 = 10
+
+/// Where Throne for Blood reads imported links.
+pub const INBOX_DIR: str = "/.config/throne-blood"
+pub const INBOX_FILE: str = "/.config/throne-blood/inbox.txt"
+
+/// Built-in config sources. Index 6 is the custom URL from state.
+pub const SOURCE_COUNT: u64 = 6
+pub const CUSTOM_SOURCE: u64 = 6
+pub const SOURCE_NAMES: [str; 6] = ["Top 100", "Iran", "Verified", "Fast", "Secure", "Light"]
+pub const SOURCE_PATHS: [str; 6] = [
+    "top100.txt",
+    "iran/configs_base64.txt",
+    "verified/configs_base64.txt",
+    "fast/configs_base64.txt",
+    "secure/configs_base64.txt",
+    "light/configs_base64.txt"
+]
+pub const SOURCE_NOTES: [str; 6] = [
+    "Short list. Servers that passed a real proxied request in three runs.",
+    "Only servers that networks inside Iran could reach.",
+    "Full verified list. Large.",
+    "Low latency servers. Large.",
+    "Servers with strong transport security. Large.",
+    "Small and quick servers. Large."
+]
+
+/// Sri Lanka ISP presets (candidates only; each package differs).
+pub const ISP_COUNT: u64 = 4
+pub const ISP_NAMES: [str; 4] = ["Dialog", "SLT-Mobitel", "Hutch", "Airtel"]
+pub const ISP_CANDIDATES: [str; 4] = [
+    "dialog.lk,genie.lk,wow.lk,hitad.lk,dialogtv.lk",
+    "slt.lk,mobitel.lk,sltmobitel.lk,peotv.com,my.slt.lk",
+    "hutch.lk",
+    "airtel.lk"
+]
+/// Common Sri Lanka services. Many packages zero-rate banks and government sites.
+pub const COMMON_CANDIDATES: str = "gov.lk,boc.lk,peoplesbank.lk,commercialbank.lk"
+
+/// SNI selection mode.
+@derive(Copy, Eq, Show) enum SniMode { Auto, Fixed }
+
+/// Test state of one config.
+@derive(Copy, Eq, Show) enum TestState { Untested, Reachable, Failed, Skipped }
+
+/// One SNI domain to try for a config.
+@derive(Eq, Show) struct Candidate {
+    domain: str
+    /// True when the domain comes from the user or the ISP presets, not from the config.
+    free: bool
+}
+
+/// Basic facts of a parsed config.
+struct RawCfg {
+    kind: str
+    name: str
+    host: str
+    port: u64
+    sni: str
+    tls: bool
+}
+
+/// One config row in the finder list.
+@derive(Show) pub struct Cfg {
+    kind: str
+    name: str
+    host: str
+    port: u64
+    orig_sni: str
+    sni: str
+    isp_sni: bool
+    tls: bool
+    state: TestState
+    ms: u64
+    detail: str
+    link: str
+    orig_link: str
+}
+
+/// Result of parsing one config list.
+@derive(Show) pub struct ParsedList {
+    cfgs: Vec<Cfg>
+    total: u64
+    skipped: u64
+    tls: u64
+    truncated: bool
+}
+
+/// Result of one TLS/SNI reachability test.
+@derive(Eq, Show) pub struct TestResult {
+    ok: bool
+    ms: u64
+    detail: str
+    rc: u64
+}
+
+pub fn source_name(i: u64) -> str {
+    if i < SOURCE_COUNT { SOURCE_NAMES[i] } else { "Custom URL" }
+}
+
+pub fn source_note(i: u64) -> str {
+    if i < SOURCE_COUNT { SOURCE_NOTES[i] } else { "Your own list URL. Plain links or base64 text." }
+}
+
+pub fn source_url(i: u64, custom: str) -> str {
+    if i < SOURCE_COUNT {
+        let p = SOURCE_PATHS[i]
+        "${REPO_RAW}/$p"
+    } else {
+        "${custom.trim()}"
+    }
+}
+
+pub fn isp_name(i: u64) -> str {
+    if i < ISP_COUNT { ISP_NAMES[i] } else { "Other" }
+}
+
+pub fn sni_mode_label(m: SniMode) -> str { if m is .Auto { "Auto" } else { "Fixed" } }
+
+pub fn state_label(st: TestState) -> str {
+    match st {
+        .Untested => "Not tested", .Reachable => "Reachable", .Failed => "Failed", .Skipped => "Skipped"
+    }
+}
+
+fn own(s: str) -> str { "${s}" }
+
+fn find_opt(s: str, pat: str) -> Option<u64> {
+    let i = s.find(pat) catch { NotFound { .. } => return .None }
+    .Some(i)
+}
+
+fn rfind_opt(s: str, pat: str) -> Option<u64> {
+    let i = std.text.rfind(s, pat) catch { NotFound { .. } => return .None }
+    .Some(i)
+}
+
+fn has_val(o: Option<u64>) -> bool {
+    match o { .Some(_) => true, .None => false }
+}
+
+fn split_once(s: str, pat: str) -> Option<(str, str)> {
+    let .Some(i) = find_opt(s, pat) else { return .None }
+    .Some((own(s[0..i]), own(s[i + pat.len()..s.len()])))
+}
+
+fn is_ascii_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+/// True when `s` is a plain host name or IPv4 address: letters, digits, `.`, `-`, `_`.
+pub fn valid_domain(s: str) -> bool {
+    let t = s.trim()
+    if t.len() == 0u64 || t.len() > 253u64 { return false }
+    let bs = std.bytes.of_str(t)
+    for i in 0..bs.len() {
+        let c = bs[i]
+        let okchar = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 122u8)
+            || (c >= 65u8 && c <= 90u8) || c == 46u8 || c == 45u8 || c == 95u8
+        if !okchar { return false }
+    }
+    true
+}
+
+fn clean_b64(s: str) -> str {
+    let out = ""
+    let bs = std.bytes.of_str(s)
+    for i in 0..bs.len() {
+        let c = bs[i]
+        let okchar = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8) || c == 43u8 || c == 47u8
+        if okchar && c < 128u8 { std.text.push_byte(mut out, c) }
+    }
+    while out.len() % 4u64 != 0u64 { std.text.push_byte(mut out, 61u8) }
+    out
+}
+
+/// Decode standard base64 text. Accepts missing padding and line breaks.
+pub fn decode_b64(s: str) -> Option<str> {
+    let clean = clean_b64(s)
+    if clean.len() == 0u64 { return .None }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(clean), std.enc.Base64.Standard) catch { std.Malformed { .. } => return .None }
+    let text = std.text.from_utf8(raw) catch { Malformed { .. } => return .None }
+    .Some(text)
+}
+
+/// Encode text as standard base64.
+pub fn encode_b64(text: str) -> Option<str> {
+    let bytes = std.bytes.of_str(text)
+    let n = std.enc.base64_encoded_len(bytes.len(), std.enc.Base64.Standard)
+    let out = Vec.filled(n, 0u8)
+    let dst = out.slice_mut(0u64, n)
+    let _ = std.enc.base64_encode_into(bytes, std.enc.Base64.Standard, mut dst)
+    let enc = std.text.from_utf8(out) catch { Malformed { .. } => return .None }
+    .Some(enc)
+}
+
+fn pct_decode(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, s.trim())
+    out
+}
+
+fn pct_encode(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s.trim(), .Component)
+    out
+}
+
+/// Value of one query parameter, percent-decoded.
+fn query_get(query: str, key: str) -> Option<str> {
+    let parts = std.text.split(query, "&")
+    for i in 0..parts.len() {
+        let .Some((k, v)) = split_once(parts[i], "=") else { continue }
+        if k == key { return .Some(pct_decode(v)) }
+    }
+    .None
+}
+
+/// Split `host:port`. Returns owned host and port, or `.None` when invalid.
+fn host_port(hp: str) -> Option<(str, u64)> {
+    let .Some(c) = rfind_opt(hp, ":") else { return .None }
+    if c == 0u64 || c + 1u64 >= hp.len() { return .None }
+    let host = own(hp[0..c])
+    let port_txt = hp[c + 1u64..hp.len()]
+    let port = std.num.parse_u64(port_txt.trim()) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if !valid_domain(host) || port == 0u64 || port > 65535u64 { return .None }
+    .Some((host, port))
+}
+
+fn parse_url_like(link: str, kind: str) -> Option<RawCfg> {
+    let .Some(sep) = find_opt(link, "://") else { return .None }
+    let after = link[sep + 3u64..link.len()]
+    let hix = find_opt(after, "#")
+    let before_frag = match hix {
+        .Some(h) => after[0..h],
+        .None => after
+    }
+    let raw_name = match hix {
+        .Some(h) => after[h + 1u64..after.len()],
+        .None => ""
+    }
+    let qix = find_opt(before_frag, "?")
+    let base = match qix {
+        .Some(q) => before_frag[0..q],
+        .None => before_frag
+    }
+    let query = match qix {
+        .Some(q) => before_frag[q + 1u64..before_frag.len()],
+        .None => ""
+    }
+    if base.ends_with("/") { base = base[0..base.len() - 1u64] }
+    let hp = match rfind_opt(base, "@") {
+        .Some(a) => base[a + 1u64..base.len()],
+        .None => base
+    }
+    let .Some((host, port)) = host_port(hp) else { return .None }
+
+    let sni_p = query_get(query, "sni") ?? ""
+    let host_p = query_get(query, "host") ?? ""
+    let sec = query_get(query, "security") ?? ""
+    let tls = false
+    let orig = ""
+    if kind == "VLESS" {
+        tls = std.text.eq_ignore_ascii_case(sec, "tls")
+        orig = if sni_p.len() > 0u64 { own(sni_p) } else if host_p.len() > 0u64 { own(host_p) } else { own(host) }
+    } else {
+        // Trojan uses TLS by default. REALITY needs its own SNI, so skip it.
+        tls = !(std.text.eq_ignore_ascii_case(sec, "reality") || std.text.eq_ignore_ascii_case(sec, "none"))
+        orig = if sni_p.len() > 0u64 { own(sni_p) } else if host_p.len() > 0u64 { own(host_p) } else { own(host) }
+    }
+    tls = tls && valid_domain(orig)
+
+    let nm = pct_decode(raw_name)
+    let name = if nm.trim().len() == 0u64 { "${kind} node" } else { nm }
+    .Some(RawCfg { kind: own(kind), name, host, port, sni: orig, tls })
+}
+
+/// Read one JSON string or number field from flat JSON text.
+fn json_get_str(json: str, key: str) -> Option<str> {
+    let needle = "\"$key\""
+    let .Some(p) = find_opt(json, needle) else { return .None }
+    let bs = std.bytes.of_str(json)
+    let i = p + needle.len()
+    while i < bs.len() && is_ascii_ws(bs[i]) { i += 1u64 }
+    if i >= bs.len() || bs[i] != 58u8 { return .None }
+    i += 1u64
+    while i < bs.len() && is_ascii_ws(bs[i]) { i += 1u64 }
+    if i >= bs.len() { return .None }
+    if bs[i] == 34u8 {
+        let start = i + 1u64
+        let j = start
+        while j < bs.len() {
+            if bs[j] == 92u8 { j += 2u64; continue }
+            if bs[j] == 34u8 { return .Some(own(json[start..j])) }
+            j += 1u64
+        }
+        return .None
+    }
+    // Number value (some lists write "port": 443).
+    let start = i
+    while i < bs.len() && ((bs[i] >= 48u8 && bs[i] <= 57u8) || bs[i] == 45u8) { i += 1u64 }
+    if i > start { return .Some(own(json[start..i])) }
+    .None
+}
+
+fn json_insert(json: str, key: str, value: str) -> str {
+    let .Some(r) = rfind_opt(json, "}") else { return own(json) }
+    let head = json[0..r]
+    let out = ""
+    out.push(head)
+    if has_val(find_opt(head, ":")) { out.push(",") }
+    out.push("\"$key\":\"$value\"")
+    out.push(json[r..json.len()])
+    out
+}
+
+/// Set a top-level string field in flat JSON text. Adds the field when missing.
+pub fn json_set_str(json: str, key: str, value: str) -> str {
+    let needle = "\"$key\""
+    let bs = std.bytes.of_str(json)
+    let .Some(p) = find_opt(json, needle) else { return json_insert(json, key, value) }
+    let i = p + needle.len()
+    while i < bs.len() && is_ascii_ws(bs[i]) { i += 1u64 }
+    if i >= bs.len() || bs[i] != 58u8 { return json_insert(json, key, value) }
+    i += 1u64
+    while i < bs.len() && is_ascii_ws(bs[i]) { i += 1u64 }
+    if i >= bs.len() { return json_insert(json, key, value) }
+    if bs[i] == 34u8 {
+        let vstart = i + 1u64
+        let j = vstart
+        let closed = u64.MAX
+        while j < bs.len() {
+            if bs[j] == 92u8 { j += 2u64; continue }
+            if bs[j] == 34u8 { closed = j; break }
+            j += 1u64
+        }
+        if closed == u64.MAX { return json_insert(json, key, value) }
+        let out = ""
+        out.push(json[0..vstart])
+        out.push(value)
+        out.push(json[closed..json.len()])
+        return out
+    }
+    // Number value: replace the token up to `,` or `}`.
+    let start = i
+    let end = start
+    while end < bs.len() && bs[end] != 44u8 && bs[end] != 125u8 && !is_ascii_ws(bs[end]) { end += 1u64 }
+    let out = ""
+    out.push(json[0..start])
+    out.push("\"$value\"")
+    out.push(json[end..json.len()])
+    out
+}
+
+fn parse_vmess(link: str) -> Option<RawCfg> {
+    let .Some(sep) = find_opt(link, "://") else { return .None }
+    let after = link[sep + 3u64..link.len()]
+    let body = match find_opt(after, "#") {
+        .Some(h) => after[0..h],
+        .None => after
+    }
+    let .Some(json) = decode_b64(body) else { return .None }
+    let add = json_get_str(json, "add") ?? ""
+    let port_txt = json_get_str(json, "port") ?? ""
+    let port = std.num.parse_u64(port_txt.trim()) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if !valid_domain(add) || port == 0u64 || port > 65535u64 { return .None }
+    let ps = json_get_str(json, "ps") ?? ""
+    let tlsv = json_get_str(json, "tls") ?? ""
+    let sni_p = json_get_str(json, "sni") ?? ""
+    let host_p = json_get_str(json, "host") ?? ""
+    let tls = std.text.eq_ignore_ascii_case(tlsv, "tls")
+    let orig = if sni_p.len() > 0u64 { own(sni_p) } else if host_p.len() > 0u64 { own(host_p) } else { own(add) }
+    tls = tls && valid_domain(orig)
+    let name = if ps.trim().len() > 0u64 { ps } else { "VMess node" }
+    .Some(RawCfg { kind: "VMess", name, host: own(add), port, sni: orig, tls })
+}
+
+fn parse_ss(link: str) -> Option<RawCfg> {
+    let .Some(sep) = find_opt(link, "://") else { return .None }
+    let after = link[sep + 3u64..link.len()]
+    let hix = find_opt(after, "#")
+    let before_frag = match hix {
+        .Some(h) => after[0..h],
+        .None => after
+    }
+    let raw_name = match hix {
+        .Some(h) => after[h + 1u64..after.len()],
+        .None => ""
+    }
+    let body = match find_opt(before_frag, "?") {
+        .Some(q) => before_frag[0..q],
+        .None => before_frag
+    }
+    if body.ends_with("/") { body = body[0..body.len() - 1u64] }
+    let decoded_body = if has_val(find_opt(body, "@")) {
+        own(body)
+    } else {
+        decode_b64(body) ?? return .None
+    }
+    let hp: str = match rfind_opt(decoded_body, "@") {
+        .Some(a) => own(decoded_body[a + 1u64..decoded_body.len()]),
+        .None => own(decoded_body)
+    }
+    let .Some((host, port)) = host_port(hp) else { return .None }
+    let nm = pct_decode(raw_name)
+    let name = if nm.trim().len() == 0u64 { "SS node" } else { nm }
+    .Some(RawCfg { kind: "SS", name, host, port, sni: "", tls: false })
+}
+
+/// Parse one share link. Keeps VLESS, VMess, Trojan, and SS configs.
+pub fn parse_cfg(link: str) -> Option<Cfg> {
+    let t = link.trim()
+    let .Some(sep) = find_opt(t, "://") else { return .None }
+    let scheme = t[0..sep]
+    let raw: Option<RawCfg> = .None
+    if std.text.eq_ignore_ascii_case(scheme, "vless") {
+        raw = parse_url_like(t, "VLESS")
+    } else if std.text.eq_ignore_ascii_case(scheme, "trojan") {
+        raw = parse_url_like(t, "Trojan")
+    } else if std.text.eq_ignore_ascii_case(scheme, "vmess") {
+        raw = parse_vmess(t)
+    } else if std.text.eq_ignore_ascii_case(scheme, "ss") {
+        raw = parse_ss(t)
+    } else {
+        return .None
+    }
+    let .Some(r) = raw else { return .None }
+    let state = if r.tls { TestState.Untested } else { TestState.Skipped }
+    let link_copy = own(t)
+    .Some(Cfg {
+        kind: r.kind, name: r.name, host: r.host, port: r.port,
+        orig_sni: own(r.sni), sni: r.sni, isp_sni: false,
+        tls: r.tls, state, ms: 0u64, detail: "",
+        link: own(link_copy), orig_link: link_copy
+    })
+}
+
+/// Turn list text (plain links or one base64 blob) into configs.
+pub fn parse_list(text: str) -> ParsedList {
+    let decoded = if has_val(find_opt(text, "://")) {
+        own(text)
+    } else {
+        decode_b64(text) ?? ""
+    }
+    let lines = std.text.split(decoded, "\n")
+    let cfgs = Vec.new<Cfg>()
+    let total = 0u64
+    let skipped = 0u64
+    let tls = 0u64
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t.len() == 0u64 || t.starts_with("#") { continue }
+        if find_opt(t, "://").is_none() { continue }
+        total += 1u64
+        if total > MAX_SHOWN {
+            skipped += 1u64
+            continue
+        }
+        match parse_cfg(t) {
+            .Some(c) => {
+                if c.tls { tls += 1u64 }
+                cfgs.push(c)
+            }
+            .None => skipped += 1u64
+        }
+    }
+    ParsedList { cfgs, total, skipped, tls, truncated: total > MAX_SHOWN }
+}
+
+fn add_cand(move out: Vec<Candidate>, domain: str, free: bool) -> Vec<Candidate> {
+    let d = domain.trim()
+    if !valid_domain(d) { return out }
+    for i in 0..out.len() {
+        if std.text.eq_ignore_ascii_case(out[i].domain, d) { return out }
+    }
+    out.push(Candidate { domain: "${d}", free })
+    out
+}
+
+/// SNI domains to try for one config, in order:
+/// user SNI, ISP preset candidates (Auto mode only), common Sri Lanka services, then the config SNI.
+pub fn candidate_list(mode: SniMode, isp: u64, fixed: str, orig: str) -> Vec<Candidate> {
+    let out = Vec.new<Candidate>()
+    let f = fixed.trim()
+    if f.len() > 0u64 { out = add_cand(move out, f, true) }
+    if mode is .Fixed {
+        if out.len() == 0u64 && orig.trim().len() > 0u64 { out = add_cand(move out, orig, false) }
+        return out
+    }
+    if mode is .Auto {
+        if isp < ISP_COUNT {
+            let list = ISP_CANDIDATES[isp]
+            for tok in std.text.split(list, ",") { out = add_cand(move out, tok, true) }
+        }
+        for tok in std.text.split(COMMON_CANDIDATES, ",") { out = add_cand(move out, tok, true) }
+    }
+    if orig.trim().len() > 0u64 { out = add_cand(move out, orig, false) }
+    out
+}
+
+/// True when `domain` is one of the user/ISP candidate domains.
+pub fn is_free_candidate(mode: SniMode, isp: u64, fixed: str, domain: str) -> bool {
+    let cands = candidate_list(mode, isp, fixed, "")
+    for i in 0..cands.len() {
+        if std.text.eq_ignore_ascii_case(cands[i].domain, domain.trim()) { return true }
+    }
+    false
+}
+
+/// Rebuild a VLESS/Trojan link with new `sni` and `host` query values.
+pub fn rewrite_url(link: str, sni: str) -> str {
+    let .Some(sep) = find_opt(link, "://") else { return own(link) }
+    let scheme = link[0..sep]
+    let after = link[sep + 3u64..link.len()]
+    let hix = find_opt(after, "#")
+    let before_frag: str = match hix {
+        .Some(h) => own(after[0..h]),
+        .None => own(after)
+    }
+    let frag: str = match hix {
+        .Some(h) => own(after[h..after.len()]),
+        .None => ""
+    }
+    let qix = find_opt(before_frag, "?")
+    let base: str = match qix {
+        .Some(q) => own(before_frag[0..q]),
+        .None => own(before_frag)
+    }
+    let query: str = match qix {
+        .Some(q) => own(before_frag[q + 1u64..before_frag.len()]),
+        .None => ""
+    }
+    let enc = pct_encode(sni)
+    let outq = ""
+    let has_sni = false
+    let has_host = false
+    let parts = std.text.split(query, "&")
+    for i in 0..parts.len() {
+        if parts[i].len() == 0u64 { continue }
+        let .Some((k, _v)) = split_once(parts[i], "=") else {
+            if outq.len() > 0u64 { outq.push("&") }
+            outq.push(parts[i])
+            continue
+        }
+        if outq.len() > 0u64 { outq.push("&") }
+        if k == "sni" {
+            outq.push("sni=$enc")
+            has_sni = true
+        } else if k == "host" {
+            outq.push("host=$enc")
+            has_host = true
+        } else {
+            outq.push(parts[i])
+        }
+    }
+    if !has_sni {
+        if outq.len() > 0u64 { outq.push("&") }
+        outq.push("sni=$enc")
+    }
+    if !has_host {
+        if outq.len() > 0u64 { outq.push("&") }
+        outq.push("host=$enc")
+    }
+    let out = ""
+    out.push(scheme)
+    out.push("://")
+    out.push(base)
+    out.push("?")
+    out.push(outq)
+    out.push(frag)
+    out
+}
+
+/// Rebuild a VMess link with new `sni` and `host` fields.
+pub fn rewrite_vmess(link: str, sni: str) -> str {
+    let .Some(sep) = find_opt(link, "://") else { return own(link) }
+    let after = link[sep + 3u64..link.len()]
+    let body = match find_opt(after, "#") {
+        .Some(h) => after[0..h],
+        .None => after
+    }
+    let .Some(json) = decode_b64(body) else { return own(link) }
+    let j1 = json_set_str(json, "sni", sni)
+    let j2 = json_set_str(j1, "host", sni)
+    let .Some(enc) = encode_b64(j2) else { return own(link) }
+    "vmess://${enc}"
+}
+
+/// Rebuild a config link with `sni` in its TLS fields. SS has no SNI field.
+pub fn rewrite_link(kind: str, link: str, sni: str) -> Option<str> {
+    if kind == "VLESS" || kind == "Trojan" { return .Some(rewrite_url(link, sni)) }
+    if kind == "VMess" { return .Some(rewrite_vmess(link, sni)) }
+    .None
+}
+
+/// Copy of `cfg` reset for a new scan (original link and SNI).
+pub fn fresh_cfg(cfg: Cfg) -> Cfg {
+    Cfg {
+        kind: cfg.kind.clone(), name: cfg.name.clone(), host: cfg.host.clone(), port: cfg.port,
+        orig_sni: cfg.orig_sni.clone(), sni: cfg.orig_sni.clone(), isp_sni: false,
+        tls: cfg.tls, state: if cfg.tls { TestState.Untested } else { TestState.Skipped },
+        ms: 0u64, detail: "", link: cfg.orig_link.clone(), orig_link: cfg.orig_link.clone()
+    }
+}
+
+/// Copy of `cfg` marked reachable with `cand` as its SNI.
+pub fn pass_test(cfg: Cfg, cand: Candidate, res: TestResult) -> Cfg {
+    let newlink = rewrite_link(cfg.kind, cfg.orig_link, cand.domain) ?? cfg.orig_link.clone()
+    Cfg {
+        kind: cfg.kind.clone(), name: cfg.name.clone(), host: cfg.host.clone(), port: cfg.port,
+        orig_sni: cfg.orig_sni.clone(), sni: cand.domain.clone(), isp_sni: cand.free,
+        tls: cfg.tls, state: TestState.Reachable, ms: res.ms, detail: res.detail.clone(),
+        link: newlink, orig_link: cfg.orig_link.clone()
+    }
+}
+
+/// Copy of `cfg` marked failed after trying `tries` SNI domains.
+pub fn fail_test(cfg: Cfg, detail: str, tries: u64) -> Cfg {
+    Cfg {
+        kind: cfg.kind.clone(), name: cfg.name.clone(), host: cfg.host.clone(), port: cfg.port,
+        orig_sni: cfg.orig_sni.clone(), sni: cfg.orig_sni.clone(), isp_sni: false,
+        tls: cfg.tls, state: TestState.Failed, ms: 0u64,
+        detail: if tries > 1u64 { "Tried ${tries} SNI · ${detail}" } else { "${detail}" },
+        link: cfg.orig_link.clone(), orig_link: cfg.orig_link.clone()
+    }
+}
+
+/// Arguments for curl that check one TLS handshake + HTTP reply.
+///
+/// `curl` connects to `host:port`, but sends `sni` as TLS server name and HTTP Host,
+/// using `--resolve`. This is the same check the ISP sees on the wire.
+/// No shell is used, so the same code runs on Linux, macOS, and Windows.
+/// `null_dev` is `/dev/null` on Unix and `NUL` on Windows.
+pub fn test_curl_args(host: str, port: u64, sni: str, null_dev: str) -> Vec<str> {
+    let a: Vec<str> = []
+    a.push("-sS")
+    a.push("-o")
+    a.push(null_dev.clone())
+    a.push("-w")
+    a.push("%{http_code} %{time_appconnect}")
+    a.push("--connect-timeout")
+    a.push("3")
+    a.push("--max-time")
+    a.push("4")
+    a.push("--insecure")
+    a.push("--resolve")
+    a.push("$sni:$port:$host")
+    a.push("https://$sni:$port/")
+    a
+}
+
+/// Milliseconds from a curl seconds string like `0.609316`.
+pub fn parse_sec_ms(s: str) -> u64 {
+    let t = s.trim()
+    let whole: u64 = 0
+    let frac: u64 = 0
+    let seen_dot = false
+    let digits = 0u64
+    let bs = std.bytes.of_str(t)
+    for i in 0..bs.len() {
+        let c = bs[i]
+        if c == 46u8 { seen_dot = true; continue }
+        if c < 48u8 || c > 57u8 { continue }
+        let d = (c - 48u8).to_u64()
+        if !seen_dot {
+            whole = whole * 10u64 + d
+        } else if digits < 3u64 {
+            frac = frac * 10u64 + d
+            digits += 1u64
+        }
+    }
+    while digits < 3u64 { frac *= 10u64; digits += 1u64 }
+    whole * 1000u64 + frac
+}
+
+fn rc_detail(rc: u64) -> str {
+    match rc {
+        6u64 => "DNS failed",
+        7u64 => "Connect failed",
+        28u64 => "Timeout",
+        35u64 => "TLS/SNI rejected",
+        52u64 => "Empty reply",
+        56u64 => "Connection lost",
+        _ => "curl error ${rc}"
+    }
+}
+
+/// Parse the output of `test_script`.
+pub fn parse_test_output(out: str) -> TestResult {
+    let t = out.trim()
+    let .Some(rp) = find_opt(t, "rc=") else {
+        return TestResult { ok: false, ms: 0u64, detail: "No result", rc: 999u64 }
+    }
+    let rc_txt = t[rp + 3u64..t.len()].trim()
+    let rc = std.num.parse_u64(rc_txt) catch { std.Malformed { .. } => 999u64, std.Overflow { .. } => 999u64 }
+    let head = t[0..rp].trim()
+    let tokens = std.text.split_whitespace(head)
+    let code = if tokens.len() > 0u64 { tokens[0] } else { "000" }
+    let tsec = if tokens.len() > 1u64 { tokens[1] } else { "0" }
+    let ms = parse_sec_ms(tsec)
+    let got_http = rc == 0u64 && code != "000" && code.len() > 0u64
+    let detail = if got_http {
+        "TLS ok · HTTP ${code}"
+    } else if rc == 0u64 {
+        "TLS ok · no HTTP reply"
+    } else {
+        rc_detail(rc)
+    }
+    TestResult { ok: got_http, ms: if got_http { ms } else { 0u64 }, detail, rc }
+}

@@ -1,0 +1,286 @@
+/// Finder page: SNI setup, source actions, working result, config table, selected detail.
+namespace scout
+
+fn wrap_lines(text: str, n: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let len = text.len
+    let bs = std.bytes.of_str(text)
+    let i = 0u64
+    while i < len {
+        let end = if i + n < len { i + n } else { len }
+        if end < len {
+            while end > i && (bs[end] & 0xC0u8) == 0x80u8 { end -= 1u64 }
+            if end == i { end = i + n }
+        }
+        out.push("${text[i..end]}")
+        i = end
+    }
+    out
+}
+
+fn candidates_preview(s: State) -> str {
+    let cands = candidate_list(s.sni_mode, s.isp, s.sni_in, "")
+    let out = ""
+    let n = if cands.len() > 9u64 { 9u64 } else { cands.len() }
+    for i in 0..n {
+        if i > 0u64 { out.push(" · ") }
+        out.push(cands[i].domain)
+    }
+    if cands.len() > n && out.len() > 0u64 { out.push(" · ...") }
+    out
+}
+
+fn draw_sni_card(mut v: ui.View<Msg>, pal: Palette, s: State) {
+    let cap = ts(mut v, pal.text3, 12.0, ui.FACE_REGULAR)
+    let mono = ts(mut v, pal.text2, 11.5, ui.FACE_TABULAR_MONO)
+    card(mut v, "sni-card", pal, |mut v| {
+        v.row("title", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.text("t", "1 · Free-package SNI", ts(mut v, pal.text, 13.5, ui.FACE_SEMIBOLD))
+            badge(mut v, "mb", sni_mode_label(s.sni_mode),
+                if s.sni_mode is .Auto { .Accent } else { .Warning }, pal)
+            v.space()
+            v.text("hint", "Sri Lanka ISP presets", ts(mut v, pal.text3, 11.5, ui.FACE_REGULAR))
+        }
+        v.text("p", "Type the domain your package gives free data to. Scout sends it as the TLS SNI and HTTP Host to each proxy server. It keeps the first domain that passes the TLS handshake.", cap)
+
+        v.row("mode-row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            segmented2(mut v, "sni-mode", pal, "Auto", "Fixed", if s.sni_mode is .Auto { 0u64 } else { 1u64 }, 58.0,
+                .SetMode(.Auto), .SetMode(.Fixed))
+            v.text("l", "ISP", ts(mut v, pal.text3, 11.0, ui.FACE_SEMIBOLD))
+            for i in 0..ISP_COUNT {
+                tab_chip(mut v, "isp${i}", pal, isp_name(i), s.isp == i && s.sni_mode is .Auto, .SetIsp(i))
+            }
+        }
+
+        v.row("input-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            input(mut v, "sni-in", pal, "My free SNI (optional, tried first), e.g. my.dialog.lk", s.sni_in, |move x| .SetSni(move x))
+        }
+
+        if s.sni_mode is .Auto {
+            v.text("order", "Try order: your SNI → ${isp_name(s.isp)} presets → common Sri Lanka services → config SNI.", cap)
+            let prev = candidates_preview(s)
+            if prev.len() > 0u64 { v.text("cands", prev, mono) }
+        } else {
+            if s.sni_in.trim().len() == 0u64 {
+                v.text("fixwarn", "Fixed mode needs a domain. Type it above, or switch to Auto.", ts(mut v, pal.danger, 12.0, ui.FACE_MEDIUM))
+            } else {
+                v.text("order", "Try order: your fixed SNI only. A server that rejects it is marked Failed.", cap)
+            }
+        }
+    })
+}
+
+fn draw_source_card(mut v: ui.View<Msg>, pal: Palette, s: State) {
+    let cap = ts(mut v, pal.text3, 12.0, ui.FACE_REGULAR)
+    let txt = ts(mut v, pal.text2, 12.0, ui.FACE_REGULAR)
+    card(mut v, "source-card", pal, |mut v| {
+        v.row("title", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.text("t", "2 · Config source", ts(mut v, pal.text, 13.5, ui.FACE_SEMIBOLD))
+            badge(mut v, "sb", source_name(s.source), .Neutral, pal)
+            v.space()
+            button(mut v, "find", "Find working config", .Primary, pal, .AutoFind)
+            button(mut v, "fetch", "Fetch configs", .Secondary, pal, .Fetch)
+            if s.scan_on { button(mut v, "stop", "Stop", .Danger, pal, .StopScan) }
+        }
+        v.text("note", source_note(s.source), cap)
+        v.text("status", s.status, txt)
+        if s.scan_on {
+            let denom = if s.scan_total > 0u64 { s.scan_total } else { 1u64 }
+            let ratio = (s.scan_tested.to_f32() / denom.to_f32())
+            v.row("prog-row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                progress(mut v, "scan-p", pal, ratio, 520.0, .Accent)
+                v.text("sn", s.scan_note, ts(mut v, pal.accent_text, 11.5, ui.FACE_MEDIUM))
+            }
+        }
+        v.row("opts", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            check_row(mut v, "stop-first", pal, "Stop at first working config", s.stop_first, .ToggleStopFirst)
+            v.space()
+            v.text("ll", "Test limit", ts(mut v, pal.text3, 11.0, ui.FACE_SEMIBOLD))
+            for i in 0..4u64 {
+                let n = LIMITS[i]
+                tab_chip(mut v, "lim${i}", pal, "${n}", s.limit == n, .SetLimit(n))
+            }
+        }
+        v.text("testhint", "Each test: curl opens a TLS connection to the server IP with the chosen SNI and reads the HTTP reply. It does not run the proxy protocol, so start the engine in Throne to confirm real traffic.", cap)
+    })
+}
+
+fn draw_best_card(mut v: ui.View<Msg>, pal: Palette, s: State) {
+    let c = s.cfgs[best_index(s)]
+    let st = v.style(ui.Style {
+        bg: .Some(pal.success_soft), border: .Some(pal.success), border_w: 1.0,
+        radius: 12.0, pad: ui.Insets.all(14.0)
+    })
+    let mono = ts(mut v, pal.text2, 11.5, ui.FACE_TABULAR_MONO)
+    v.col("best-card", ui.Box { style: st, w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        v.row("row1", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            icon(mut v, "ck", "checkmark", 14.0, 14.0, pal.success)
+            v.col("l", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("t", "Working config found", ts(mut v, pal.success, 13.5, ui.FACE_SEMIBOLD))
+                v.text("s", "${c.name} · ${c.kind} ${c.host}:${c.port}", ts(mut v, pal.text2, 12.0, ui.FACE_REGULAR))
+            }
+            badge(mut v, "fb", if c.isp_sni { "Free SNI" } else { "Default SNI" }, if c.isp_sni { .Success } else { .Warning }, pal)
+            badge(mut v, "msb", "${c.ms} ms", latency_tone(c.ms), pal)
+            button(mut v, "send-best", "Send to Throne", .Primary, pal, .SendBest)
+            button_sm(mut v, "retest", "Test again", .Secondary, pal, .RetestBest)
+        }
+        v.text("sni", "SNI: ${c.sni} · ${c.detail}", mono)
+    }
+}
+
+fn table_header(mut v: ui.View<Msg>, pal: Palette) {
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(12.0, 7.0) })
+    v.row("thead", ui.Box { style: pad, w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+        v.row("h-idx", ui.Box { w: .Fixed(28.0), h: .Hug }) { mut v => v.text("t", "#", ts(mut v, pal.text3, 11.0, ui.FACE_SEMIBOLD)) }
+        v.row("h-cfg", ui.Box { w: .Fill, h: .Hug }) { mut v => v.text("t", "CONFIG / NAME", ts(mut v, pal.text3, 11.0, ui.FACE_SEMIBOLD)) }
+        v.row("h-sni", ui.Box { w: .Fixed(168.0), h: .Hug }) { mut v => v.text("t", "SNI", ts(mut v, pal.text3, 11.0, ui.FACE_SEMIBOLD)) }
+        v.row("h-test", ui.Box { w: .Fixed(196.0), h: .Hug }) { mut v => v.text("t", "TEST", ts(mut v, pal.text3, 11.0, ui.FACE_SEMIBOLD)) }
+    }
+}
+
+fn cfg_columns(mut v: ui.View<Msg>, pal: Palette, c: Cfg, i: u64, selected: bool) {
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+    let tc = tone_color(pal, state_tone(c.state))
+    v.row("cols", ui.Box { style: pad, w: .Fill, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
+        v.row("idx", ui.Box { w: .Fixed(28.0), h: .Hug, align: .Center }) { mut v =>
+            if selected {
+                icon(mut v, "ck", "checkmark", 11.0, 11.0, pal.accent_text)
+            } else {
+                v.text("n", "${i + 1u64}", ts(mut v, pal.text3, 11.5, ui.FACE_TABULAR_MONO))
+            }
+        }
+        v.col("cfg", ui.Box { w: .Fill, h: .Hug, gap: 1.0, justify: .Center }) { mut v =>
+            v.text("addr", "${c.host}:${c.port}", ts(mut v, pal.text2, 12.5, ui.FACE_TABULAR_MONO))
+            v.text("nm", "${c.kind} · ${c.name}", ts(mut v, if selected { pal.text } else { pal.text2 }, 11.5, ui.FACE_REGULAR))
+        }
+        v.row("sni", ui.Box { w: .Fixed(168.0), h: .Hug }) { mut v =>
+            if c.tls {
+                v.text("s", c.sni, ts(mut v, if c.isp_sni { pal.accent_text } else { pal.text3 }, 11.5, ui.FACE_TABULAR_MONO))
+            } else {
+                v.text("s", "—", ts(mut v, pal.text3, 12.0, ui.FACE_REGULAR))
+            }
+        }
+        v.row("test", ui.Box { w: .Fixed(196.0), h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            status_dot(mut v, "d", tc, 6.0)
+            v.text("st", state_label(c.state), ts(mut v, tc, 11.5, ui.FACE_MEDIUM))
+            if c.ms > 0u64 {
+                v.text("ms", "${c.ms} ms", ts(mut v, pal.text3, 11.0, ui.FACE_TABULAR_MONO))
+            }
+        }
+    }
+}
+
+fn cfg_row(mut v: ui.View<Msg>, pal: Palette, c: Cfg, i: u64, selected: bool) {
+    let st = v.style(ui.Style {
+        bg: .Some(if selected { pal.accent_soft } else { ui.Color.clear() }),
+        hover_bg: .Some(if selected { pal.accent_soft } else { pal.control }),
+        pressed_bg: .Some(pal.control_press),
+        border: .Some(ui.Color.clear()), border_w: 0.0, radius: 0.0, pad: ui.Insets.zero()
+    })
+    v.stack("row${i}", ui.Box { w: .Fill, h: .Fixed(42.0) }) { mut v =>
+        v.button_box("act", "", .Fill, .Fill, st, .Select(i))
+        v.describe_label("${c.name}, ${c.kind}, ${c.host}:${c.port}, SNI ${c.sni}, ${state_label(c.state)}")
+        v.describe(sel_flags(selected), "")
+        cfg_columns(mut v, pal, c, i, selected)
+    }
+}
+
+fn draw_list_card(mut v: ui.View<Msg>, pal: Palette, s: State) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.raised), border: .Some(pal.border_soft), border_w: 1.0,
+        radius: 12.0, clip_children: true
+    })
+    let empty_col = v.style(ui.Style { bg: .Some(pal.control), radius: 10.0, pad: ui.Insets.all(18.0) })
+    let cap = ts(mut v, pal.text3, 11.5, ui.FACE_REGULAR)
+    v.col("table", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+        v.row("ttl", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: 12.0, right: 12.0, top: 10.0, bottom: 0.0 } }), w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("t", "Configs in this list", ts(mut v, pal.text, 13.0, ui.FACE_SEMIBOLD))
+            let selt = sel_index(s)
+            if selt < s.cfgs.len() {
+                let c = s.cfgs[selt]
+                v.text("selhint", "Selected: ${c.kind} ${c.host}:${c.port}", cap)
+            } else if s.cfgs.len() > 0u64 {
+                v.text("selhint", "Click a row to see its link and test it alone.", cap)
+            }
+        }
+        v.spacer("gap", .Fixed { pt: 8.0 }, .Hug)
+        table_header(mut v, pal)
+        divider(mut v, "thr", pal)
+        if s.cfgs.len() == 0u64 {
+            v.col("empty-wrap", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
+                v.col("empty", ui.Box { style: empty_col, w: .Fixed(460.0), h: .Hug, gap: 6.0 }) { mut v =>
+                    v.text("t", "No configs loaded", ts(mut v, pal.text, 13.5, ui.FACE_SEMIBOLD))
+                    v.text("p", "Pick a source, then press Find working config. Scout fetches the list, applies your SNI rules, and tests each TLS server.", ts(mut v, pal.text3, 12.0, ui.FACE_REGULAR))
+                }
+            }
+        } else {
+            let sel_i = sel_index(s)
+            v.scroll("rows", ui.Box { w: .Fill, h: .Fixed(300.0) }) { mut v =>
+                v.col("rows-col", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                    for i in 0..s.cfgs.len() {
+                        cfg_row(mut v, pal, s.cfgs[i], i, i == sel_i)
+                    }
+                }
+            }
+        }
+        if s.cfgs.len() > 0u64 {
+            divider(mut v, "tfr", pal)
+            let pad = v.style(ui.Style { pad: ui.Insets.xy(12.0, 8.0) })
+            v.row("tfoot", ui.Box { style: pad, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                let trunc = if s.truncated { " · showing first ${s.cfgs.len()} of ${s.total}" } else { "" }
+                v.text("l", "List total ${s.total}${trunc} · skipped ${s.skipped} (unsupported or bad links)", cap)
+                v.text("r", "Test limit ${s.limit} TLS configs", cap)
+            }
+        }
+    }
+}
+
+fn draw_selected_card(mut v: ui.View<Msg>, pal: Palette, s: State) {
+    let sel = sel_index(s)
+    if sel >= s.cfgs.len() { return }
+    let c = s.cfgs[sel]
+    let cap = ts(mut v, pal.text3, 12.0, ui.FACE_REGULAR)
+    let mono = ts(mut v, pal.text2, 11.0, ui.FACE_TABULAR_MONO)
+    card(mut v, "sel-card", pal, |mut v| {
+        v.row("title", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("t", "Selected config", ts(mut v, pal.text, 13.5, ui.FACE_SEMIBOLD))
+            badge(mut v, "kb", c.kind, .Neutral, pal)
+            badge(mut v, "stb", state_label(c.state), state_tone(c.state), pal)
+            v.space()
+            button(mut v, "send-sel", "Send to Throne", .Primary, pal, .SendSelected)
+            button(mut v, "test-sel", "Test selected", .Secondary, pal, .TestSelected)
+        }
+        v.text("nm", c.name, ts(mut v, pal.text, 13.0, ui.FACE_MEDIUM))
+        kv_row(mut v, "kv-addr", pal, "Address", "${c.host}:${c.port}")
+        if c.tls {
+            let kind = if c.isp_sni { "free-package SNI" } else { "config SNI" }
+            kv_row(mut v, "kv-sni", pal, "SNI", "${c.sni} (${kind})")
+            let test_txt = if c.ms > 0u64 { "${c.detail} · ${c.ms} ms" } else { "${c.detail}" }
+            kv_row(mut v, "kv-test", pal, "Last test", test_txt)
+        } else {
+            kv_row(mut v, "kv-sni", pal, "SNI", "Not a TLS config. SNI test does not apply.")
+        }
+        let code_st = v.style(ui.Style {
+            bg: .Some(pal.control), border: .Some(pal.border_soft), border_w: 1.0,
+            radius: 9.0, pad: ui.Insets.all(10.0)
+        })
+        v.col("code", ui.Box { style: code_st, w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text("cl", "LINK SENT TO THRONE", ts(mut v, pal.text3, 10.0, ui.FACE_SEMIBOLD))
+            let lines = wrap_lines(c.link, 96u64)
+            for i in 0..lines.len() {
+                v.text("ln${i}", lines[i], mono)
+            }
+        }
+        if !c.tls {
+            v.text("h", "SS links have no SNI field. They can still be sent to Throne, but Scout cannot test or change their SNI.", cap)
+        }
+    })
+}
+
+pub fn draw_finder(mut v: ui.View<Msg>, pal: Palette, s: State) {
+    draw_sni_card(mut v, pal, s)
+    draw_source_card(mut v, pal, s)
+    if has_best(s) { draw_best_card(mut v, pal, s) }
+    draw_list_card(mut v, pal, s)
+    draw_selected_card(mut v, pal, s)
+}

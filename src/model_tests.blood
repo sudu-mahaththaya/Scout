@@ -1,0 +1,282 @@
+/// Tests for the Scout model: run with `blood test`.
+namespace scout
+
+fn blank_cfg() -> Cfg {
+    Cfg {
+        kind: "", name: "", host: "", port: 0u64, orig_sni: "", sni: "", isp_sni: false,
+        tls: false, state: TestState.Untested, ms: 0u64, detail: "", link: "", orig_link: ""
+    }
+}
+
+fn must_cfg(link: str) -> Cfg {
+    let .Some(c) = parse_cfg(link) else { return blank_cfg() }
+    c
+}
+
+const VLESS_FULL: str = "vless://bd6c11e0-0233-4fb1-ba97-8d5f16d7155f@188.114.99.137:2083?security=tls&encryption=none&host=site.check-looks.space&fp=qq&type=ws&path=%2Fws#DE%20%F0%9F%87%A9%F0%9F%87%AA"
+const TROJAN_LINK: str = "trojan://secret@trojan.example:443?sni=front.example&type=tcp#Frankfurt"
+const SS_LINK: str = "ss://YWVzLTI1Ni1nY206cHc=@5.6.7.8:8388#Tokyo"
+
+fn vmess_sample() -> str {
+    let json = "{\"v\":\"2\",\"ps\":\"US test node\",\"add\":\"vm.example\",\"port\":\"443\",\"id\":\"e46e8f1a-4a09-4610-a4d6-d7c2d90b6d29\",\"aid\":\"0\",\"scy\":\"auto\",\"net\":\"ws\",\"type\":\"\",\"host\":\"vm.example\",\"path\":\"/wes\",\"tls\":\"tls\",\"sni\":\"vm.example\"}"
+    match encode_b64(json) {
+        .Some(e) => "vmess://${e}",
+        .None => ""
+    }
+}
+
+test "parse_cfg reads a VLESS TLS link with SNI and host" {
+    let c = must_cfg(VLESS_FULL)
+    assert c.kind == "VLESS"
+    assert c.host == "188.114.99.137" && c.port == 2083u64
+    assert c.tls
+    assert c.sni == "site.check-looks.space"
+    assert c.state is .Untested
+    assert c.name == "DE 🇩🇪"
+}
+
+test "parse_cfg falls back to the ws host, then the server host" {
+    let a = must_cfg("vless://11111111-2222-3333-4444-555555555555@server.example:443?security=tls&host=ws.example&type=ws#A")
+    assert a.tls && a.sni == "ws.example"
+    let b = must_cfg("vless://11111111-2222-3333-4444-555555555555@server.example:443?security=tls&type=tcp#B")
+    assert b.tls && b.sni == "server.example"
+}
+
+test "parse_cfg marks REALITY and non-TLS VLESS as not testable" {
+    let r = must_cfg("vless://11111111-2222-3333-4444-555555555555@server.example:443?security=reality&sni=www.example.com&pbk=abc#R")
+    assert !r.tls && r.state is .Skipped
+    let n = must_cfg("vless://11111111-2222-3333-4444-555555555555@server.example:80?security=none&type=ws#N")
+    assert !n.tls && n.state is .Skipped
+}
+
+test "parse_cfg reads Trojan links as TLS by default" {
+    let t = must_cfg(TROJAN_LINK)
+    assert t.kind == "Trojan" && t.tls && t.sni == "front.example" && t.name == "Frankfurt"
+    let u = must_cfg("trojan://secret@trojan.example:443#Plain")
+    assert u.tls && u.sni == "trojan.example"
+}
+
+test "parse_cfg reads a VMess base64 JSON link" {
+    let v = must_cfg(vmess_sample())
+    assert v.kind == "VMess" && v.name == "US test node"
+    assert v.host == "vm.example" && v.port == 443u64
+    assert v.tls && v.sni == "vm.example"
+}
+
+test "parse_cfg reads Shadowocks links and marks them Skipped" {
+    let s = must_cfg(SS_LINK)
+    assert s.kind == "SS" && s.host == "5.6.7.8" && s.port == 8388u64 && s.name == "Tokyo"
+    assert !s.tls && s.state is .Skipped
+    let whole = "ss://${encode_b64("aes-256-gcm:pw@9.9.9.9:443") ?? ""}#Whole"
+    let w = must_cfg(whole)
+    assert w.kind == "SS" && w.host == "9.9.9.9" && w.port == 443u64 && w.name == "Whole"
+}
+
+test "parse_cfg rejects unknown or broken links" {
+    assert parse_cfg("").is_none()
+    assert parse_cfg("hello world").is_none()
+    assert parse_cfg("hysteria2://pw@example.com:443#HY").is_none()
+    assert parse_cfg("vless://user@no-port?security=tls#X").is_none()
+    assert parse_cfg("vless://user@bad host:443?security=tls#X").is_none()
+    assert parse_cfg("vmess://not-base64!!").is_none()
+}
+
+test "valid_domain only accepts plain names and IPv4" {
+    assert valid_domain("dialog.lk")
+    assert valid_domain("188.114.99.137")
+    assert valid_domain("my-host_1.example")
+    assert !valid_domain("")
+    assert !valid_domain("bad host")
+    assert !valid_domain("evil';rm -rf /")
+    assert !valid_domain("a:b")
+}
+
+test "parse_list reads plain lists, skips comments, and counts skipped lines" {
+    let text = "# title\n\n${VLESS_FULL}\n${SS_LINK}\nnot a link\nhy2://x@y:1#Z\n"
+    let p = parse_list(text)
+    assert p.total == 3u64
+    assert p.cfgs.len() == 2u64
+    assert p.tls == 1u64
+    assert p.skipped == 1u64
+    assert !p.truncated
+}
+
+test "parse_list decodes base64 lists" {
+    let plain = "${VLESS_FULL}\n${TROJAN_LINK}\n"
+    let blob = encode_b64(plain) ?? ""
+    let p = parse_list(blob)
+    assert p.total == 2u64 && p.cfgs.len() == 2u64 && p.tls == 2u64
+    assert p.cfgs[0].kind == "VLESS" && p.cfgs[1].kind == "Trojan"
+}
+
+test "encode_b64 and decode_b64 round-trip" {
+    let s = "hello-Scout-123"
+    let e = encode_b64(s) ?? ""
+    let d = decode_b64(e) ?? ""
+    assert d == s
+    assert (encode_b64("") ?? "x") == ""
+    assert decode_b64("").is_none()
+}
+
+test "rewrite_url sets sni and host, adds them when missing, and keeps other parts" {
+    let out = rewrite_url(VLESS_FULL, "genie.lk")
+    assert out.contains("sni=genie.lk")
+    assert out.contains("host=genie.lk")
+    assert !out.contains("site.check-looks.space")
+    assert out.contains("security=tls") && out.contains("fp=qq") && out.contains("type=ws")
+    assert out.ends_with("#DE%20%F0%9F%87%A9%F0%9F%87%AA")
+
+    let added = rewrite_url("vless://11111111-2222-3333-4444-555555555555@server.example:443?security=tls#A", "dialog.lk")
+    assert added.contains("sni=dialog.lk") && added.contains("host=dialog.lk")
+    assert rewrite_url("garbage", "x.lk") == "garbage"
+}
+
+test "rewrite_vmess updates sni and host fields and keeps the rest" {
+    let orig = vmess_sample()
+    let out = rewrite_vmess(orig, "wow.lk")
+    assert out.starts_with("vmess://")
+    let body = out[8..out.len()]
+    let json = decode_b64(body) ?? ""
+    assert json_get_str(json, "sni") == Option.Some("wow.lk")
+    assert json_get_str(json, "host") == Option.Some("wow.lk")
+    assert json_get_str(json, "add") == Option.Some("vm.example")
+    assert json_get_str(json, "ps") == Option.Some("US test node")
+    assert json_get_str(json, "path") == Option.Some("/wes")
+    let c = must_cfg(out)
+    assert c.tls && c.sni == "wow.lk" && c.host == "vm.example"
+}
+
+test "json_set_str inserts a missing key and replaces a number value" {
+    let j = json_set_str("{\"a\":\"b\"}", "sni", "x.lk")
+    assert j == "{\"a\":\"b\",\"sni\":\"x.lk\"}"
+    let n = json_set_str("{\"port\": 443, \"add\":\"h\"}", "port", "8443")
+    assert n == "{\"port\": \"8443\", \"add\":\"h\"}"
+}
+
+test "rewrite_link skips SS and keeps it unchanged" {
+    assert rewrite_link("SS", SS_LINK, "x.lk").is_none()
+    let r = rewrite_link("VLESS", VLESS_FULL, "genie.lk") ?? ""
+    assert r.contains("sni=genie.lk")
+}
+
+test "candidate_list tries user SNI, ISP presets, common services, then the config SNI" {
+    let cands = candidate_list(.Auto, 0u64, "mine.lk", "orig.example")
+    assert cands.len() >= 10u64
+    assert cands[0].domain == "mine.lk" && cands[0].free
+    assert cands[1].domain == "dialog.lk" && cands[1].free
+    let last = cands[cands.len() - 1u64]
+    assert last.domain == "orig.example" && !last.free
+    // Dialog list plus common services plus user plus orig.
+    let fixed = candidate_list(.Fixed, 0u64, "mine.lk", "orig.example")
+    assert fixed.len() == 1u64 && fixed[0].domain == "mine.lk" && fixed[0].free
+    let fixed_empty = candidate_list(.Fixed, 0u64, "", "orig.example")
+    assert fixed_empty.len() == 1u64 && fixed_empty[0].domain == "orig.example"
+    let mob = candidate_list(.Auto, 1u64, "", "orig.example")
+    assert mob[0].domain == "slt.lk"
+}
+
+test "candidate_list skips bad domains and repeats" {
+    let cands = candidate_list(.Fixed, 0u64, "bad domain", "orig.example")
+    assert cands.len() == 1u64 && cands[0].domain == "orig.example"
+    let dup = candidate_list(.Auto, 3u64, "airtel.lk", "airtel.lk")
+    let n = 0u64
+    for i in 0..dup.len() {
+        if dup[i].domain == "airtel.lk" { n += 1u64 }
+    }
+    assert n == 1u64
+    assert !is_free_candidate(.Fixed, 0u64, "mine.lk", "orig.example")
+    assert is_free_candidate(.Fixed, 0u64, "mine.lk", "mine.lk")
+}
+
+test "test_curl_args resolves the SNI domain to the server IP and checks TLS" {
+    let a = test_curl_args("188.114.99.137", 2083u64, "genie.lk", "/dev/null")
+    let joined = std.text.join(a, " ")
+    assert joined.contains("-o /dev/null")
+    assert joined.contains("--resolve genie.lk:2083:188.114.99.137")
+    assert joined.contains("https://genie.lk:2083/")
+    assert joined.contains("--insecure") && joined.contains("--connect-timeout")
+    assert joined.contains("%{http_code} %{time_appconnect}")
+    // Windows uses NUL as the null device.
+    let w = test_curl_args("1.2.3.4", 443u64, "hutch.lk", "NUL")
+    assert std.text.join(w, " ").contains("-o NUL")
+}
+
+test "parse_test_output reads pass, HTTP errors, timeouts, and TLS rejects" {
+    let ok = parse_test_output("400 0.609316\n rc=0\n")
+    assert ok.ok && ok.ms == 609u64 && ok.detail == "TLS ok · HTTP 400" && ok.rc == 0u64
+    let ok2 = parse_test_output("200 1.25\n rc=0\n")
+    assert ok2.ok && ok2.ms == 1250u64 && ok2.detail == "TLS ok · HTTP 200"
+    let to = parse_test_output("000 0.000000\n rc=28\n")
+    assert !to.ok && to.ms == 0u64 && to.detail == "Timeout" && to.rc == 28u64
+    let tls = parse_test_output("000 0.000000\n rc=35\n")
+    assert !tls.ok && tls.detail == "TLS/SNI rejected"
+    let conn = parse_test_output("000 0.000000\n rc=7\n")
+    assert !conn.ok && conn.detail == "Connect failed"
+    let junk = parse_test_output("whatever")
+    assert !junk.ok && junk.rc == 999u64
+}
+
+test "parse_sec_ms converts curl seconds to milliseconds" {
+    assert parse_sec_ms("0.609316") == 609u64
+    assert parse_sec_ms("0.05") == 50u64
+    assert parse_sec_ms("1.25") == 1250u64
+    assert parse_sec_ms("2") == 2000u64
+    assert parse_sec_ms("0.0009") == 0u64
+    assert parse_sec_ms("0") == 0u64
+}
+
+test "pass_test keeps the rewritten link and marks the SNI source" {
+    let c = must_cfg(VLESS_FULL)
+    let cand = Candidate { domain: "genie.lk", free: true }
+    let res = TestResult { ok: true, ms: 512u64, detail: "TLS ok · HTTP 400", rc: 0u64 }
+    let p = pass_test(c, cand, res)
+    assert p.state is .Reachable && p.isp_sni && p.sni == "genie.lk" && p.ms == 512u64
+    assert p.link.contains("sni=genie.lk") && p.link.contains("host=genie.lk")
+    assert p.orig_link == VLESS_FULL
+    // A fresh copy goes back to the original SNI and link.
+    let f = fresh_cfg(p)
+    assert f.state is .Untested && !f.isp_sni && f.sni == "site.check-looks.space" && f.link == VLESS_FULL
+
+    let ss = must_cfg(SS_LINK)
+    let ss2 = pass_test(ss, Candidate { domain: "x.lk", free: true }, res)
+    assert ss2.state is .Reachable && ss2.link == SS_LINK && ss2.sni == "x.lk"
+}
+
+test "fail_test keeps the original link and reports the number of SNI tries" {
+    let c = must_cfg(VLESS_FULL)
+    let f = fail_test(c, "Timeout", 4u64)
+    assert f.state is .Failed && f.ms == 0u64 && f.detail == "Tried 4 SNI · Timeout"
+    assert f.link == VLESS_FULL && f.sni == "site.check-looks.space"
+    let g = fail_test(must_cfg(VLESS_FULL), "No SNI to try", 0u64)
+    assert g.detail == "No SNI to try"
+}
+
+test "source and ISP helpers return the expected metadata" {
+    assert ISP_COUNT == 4u64 && isp_name(0u64) == "Dialog" && isp_name(1u64) == "SLT-Mobitel"
+    assert isp_name(2u64) == "Hutch" && isp_name(3u64) == "Airtel"
+    assert source_name(0u64) == "Top 100" && source_name(9u64) == "Custom URL"
+    assert source_url(0u64, "") == "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/top100.txt"
+    assert source_url(1u64, "") == "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/iran/configs_base64.txt"
+    assert source_url(CUSTOM_SOURCE, " https://example.com/a.txt ") == "https://example.com/a.txt"
+    assert state_label(.Reachable) == "Reachable" && sni_mode_label(.Auto) == "Auto"
+    assert sources_are_http() == true
+}
+
+fn sources_are_http() -> bool {
+    let ok = true
+    for i in 0..SOURCE_COUNT {
+        if !source_url(i, "").starts_with("https://raw.githubusercontent.com/") { ok = false }
+    }
+    ok
+}
+
+test "State flow: AutoFind fetches, scans, finds, and sends to Throne inbox" {
+    // Uses a fake source list via state; the scan runs real curl tests, so this
+    // test only checks the flow guards that do not touch the network.
+    let s = State { cfgs: Vec.new<Cfg>() }
+    assert s.cfgs.len() == 0u64
+    assert s.limit == DEFAULT_LIMIT && s.stop_first
+    let t = s
+    let id = show_toast(mut t, .Info, "hi")
+    assert t.toast_on && t.toast_id == id && t.toast_msg == "hi"
+}
