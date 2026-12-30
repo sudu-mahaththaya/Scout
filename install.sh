@@ -9,4 +9,15 @@ echo "Downloading Scout..."
 curl -fsSL "$URL" -o "$INSTALL_DIR/scout"
 chmod +x "$INSTALL_DIR/scout"
 echo "Installed to $INSTALL_DIR/scout"
-echo "Make sure $INSTALL_DIR is in your PATH."
+case ":$PATH:" in
+  *":$INSTALL_DIR:"*) ;;
+  *)
+    for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
+      if [ -f "$rc" ] && ! grep -q "$INSTALL_DIR" "$rc"; then
+        printf '\nexport PATH="%s:$PATH"\n' "$INSTALL_DIR" >> "$rc"
+      fi
+    done
+    export PATH="$INSTALL_DIR:$PATH"
+    echo "Added $INSTALL_DIR to PATH. Restart your shell or run: export PATH=\"$INSTALL_DIR:\$PATH\""
+    ;;
+esac
