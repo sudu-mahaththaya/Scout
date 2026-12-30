@@ -7,7 +7,7 @@ pub fn draw_sources(mut v: ui.View<Msg>, pal: Palette, s: State) {
 
     card(mut v, "src-list", pal, |mut v| {
         v.text("t", "Config sources", ts(mut v, pal.text, 13.5, ui.FACE_SEMIBOLD))
-        v.text("p", "Lists from 0xRadikal/Free-v2ray-Configs. Scout reads plain link lists and base64 lists. The repository updates often, so fetch again when results get old.", cap)
+        v.text("p", "Built-in lists from 0xRadikal, barry-far, MatinGhanbari, MahanKenway, and patterniha. Scout reads plain link lists and base64 lists. The repositories update often, so fetch again when results get old.", cap)
         for i in 0..SOURCE_COUNT {
             let active = s.source == i
             v.row("src${i}", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>

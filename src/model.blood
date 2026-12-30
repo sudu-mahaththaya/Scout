@@ -14,25 +14,47 @@ pub const DEFAULT_LIMIT: u64 = 10
 pub const INBOX_DIR: str = "/.config/throne-blood"
 pub const INBOX_FILE: str = "/.config/throne-blood/inbox.txt"
 
-/// Built-in config sources. Index 6 is the custom URL from state.
-pub const SOURCE_COUNT: u64 = 6
-pub const CUSTOM_SOURCE: u64 = 6
-pub const SOURCE_NAMES: [str; 6] = ["Top 100", "Iran", "Verified", "Fast", "Secure", "Light"]
-pub const SOURCE_PATHS: [str; 6] = [
-    "top100.txt",
-    "iran/configs_base64.txt",
-    "verified/configs_base64.txt",
-    "fast/configs_base64.txt",
-    "secure/configs_base64.txt",
-    "light/configs_base64.txt"
+/// Built-in config sources. Last index is the custom URL from state.
+pub const SOURCE_COUNT: u64 = 11
+pub const CUSTOM_SOURCE: u64 = 11
+pub const SOURCE_NAMES: [str; 11] = [
+    "0xRadikal Top 100",
+    "0xRadikal Iran",
+    "0xRadikal Verified",
+    "0xRadikal Fast",
+    "0xRadikal Secure",
+    "0xRadikal Light",
+    "barry-far All",
+    "barry-far All Base64",
+    "MatinGhanbari Super",
+    "MahanKenway Mix",
+    "patterniha Base64"
 ]
-pub const SOURCE_NOTES: [str; 6] = [
+pub const SOURCE_URLS: [str; 11] = [
+    "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/top100.txt",
+    "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/iran/configs_base64.txt",
+    "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/verified/configs_base64.txt",
+    "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/fast/configs_base64.txt",
+    "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/secure/configs_base64.txt",
+    "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/light/configs_base64.txt",
+    "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
+    "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_base64_Sub.txt",
+    "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/v2ray/super-sub.txt",
+    "https://raw.githubusercontent.com/MahanKenway/Freedom-V2Ray/main/configs/mix_sub.txt",
+    "https://raw.githubusercontent.com/patterniha/free-configs/main/configs_base64.txt"
+]
+pub const SOURCE_NOTES: [str; 11] = [
     "Short list. Servers that passed a real proxied request in three runs.",
     "Only servers that networks inside Iran could reach.",
     "Full verified list. Large.",
     "Low latency servers. Large.",
     "Servers with strong transport security. Large.",
-    "Small and quick servers. Large."
+    "Small and quick servers. Large.",
+    "Combined list from barry-far. Updates every 15 minutes.",
+    "Base64 combined list from barry-far. Updates every 15 minutes.",
+    "Super subscription of top tested configs from MatinGhanbari. Updates every 15 minutes.",
+    "Mixed raw and base64 subscription from MahanKenway. Updates every 2 hours.",
+    "Aggregated Cloudflare-backed nodes from patterniha."
 ]
 
 /// Sri Lanka ISP presets (candidates only; each package differs).
@@ -114,8 +136,7 @@ pub fn source_note(i: u64) -> str {
 
 pub fn source_url(i: u64, custom: str) -> str {
     if i < SOURCE_COUNT {
-        let p = SOURCE_PATHS[i]
-        "${REPO_RAW}/$p"
+        SOURCE_URLS[i]
     } else {
         "${custom.trim()}"
     }
