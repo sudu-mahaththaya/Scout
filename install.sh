@@ -6,9 +6,14 @@ INSTALL_DIR="${HOME}/.local/bin"
 LIB_DIR="${HOME}/.local/lib"
 mkdir -p "$INSTALL_DIR" "$LIB_DIR"
 URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
 echo "Downloading Scout..."
-curl -fsSL "$URL" -o "$INSTALL_DIR/scout"
-chmod +x "$INSTALL_DIR/scout"
+# Download to a temp file, then move it into place. Writing over a running
+# binary fails with ETXTBSY; a move replaces the path without touching it.
+curl -fsSL "$URL" -o "$TMP_DIR/scout"
+chmod +x "$TMP_DIR/scout"
+mv -f "$TMP_DIR/scout" "$INSTALL_DIR/scout"
 echo "Installed to $INSTALL_DIR/scout"
 
 # Scout needs libwgpu_native.so (wgpu-native v29, the version Blood links).
@@ -17,8 +22,6 @@ if [ ! -e "$LIB_DIR/libwgpu_native.so" ]; then
   WGPU_VERSION="v29.0.1.1"
   WGPU_ZIP_URL="https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-linux-x86_64-release.zip"
   echo "Downloading libwgpu_native.so (wgpu-native ${WGPU_VERSION})..."
-  TMP_DIR="$(mktemp -d)"
-  trap 'rm -rf "$TMP_DIR"' EXIT
   curl -fsSL "$WGPU_ZIP_URL" -o "$TMP_DIR/wgpu.zip"
   if command -v unzip >/dev/null 2>&1; then
     unzip -q -o "$TMP_DIR/wgpu.zip" "lib/libwgpu_native.so" -d "$TMP_DIR"
@@ -32,7 +35,8 @@ PY
     echo "Error: need unzip or python3 to unpack wgpu-native." >&2
     exit 1
   fi
-  install -m 755 "$TMP_DIR/lib/libwgpu_native.so" "$LIB_DIR/libwgpu_native.so"
+  install -m 755 "$TMP_DIR/lib/libwgpu_native.so" "$LIB_DIR/libwgpu_native.so.tmp"
+  mv -f "$LIB_DIR/libwgpu_native.so.tmp" "$LIB_DIR/libwgpu_native.so"
   echo "Installed $LIB_DIR/libwgpu_native.so"
 fi
 
